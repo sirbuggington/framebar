@@ -49,6 +49,26 @@ enum CameraSourceRecoverySelfTest {
             throw RecordingFailure("Private camera sources appeared as a finished capture.")
         }
         try files.removeItem(at: moved)
+        let screenOnly = files.temporaryDirectory.appendingPathComponent("FrameRecording-" + UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: screenOnly, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: screenOnly) }
+        let rawScreen = screenOnly.appendingPathComponent("Recording.mp4")
+        try Data([7, 8, 9]).write(to: rawScreen)
+        let rawInode = try files.attributesOfItem(atPath: rawScreen.path)[.systemFileNumber] as? NSNumber
+        let openScreen = sources.retain(screenOnly, writersClosed: false)
+        let openScreenAgain = sources.retain(screenOnly, writersClosed: false)
+        guard openScreen == screenOnly, openScreenAgain == screenOnly, reopened() == [screenOnly] else {
+            throw RecordingFailure("An open screen-only recording was moved, duplicated, or forgotten across launch.")
+        }
+        let movedScreen = sources.retain(screenOnly, writersClosed: true)
+        let storedScreen = movedScreen.appendingPathComponent("Recording.mp4")
+        guard movedScreen != screenOnly, !files.fileExists(atPath: screenOnly.path), reopened() == [movedScreen],
+              try Data(contentsOf: storedScreen) == Data([7, 8, 9]), let rawInode,
+              try files.attributesOfItem(atPath: storedScreen.path)[.systemFileNumber] as? NSNumber == rawInode,
+              completed.files.isEmpty, history.entries.isEmpty else {
+            throw RecordingFailure("A closed screen-only recording did not move intact into durable recovery.")
+        }
+        try files.removeItem(at: movedScreen)
         let link = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try files.createSymbolicLink(at: link, withDestinationURL: test)
         guard reopened().isEmpty else {

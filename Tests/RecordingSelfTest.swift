@@ -56,6 +56,12 @@ enum RecordingSelfTest {
         let composite = folder.appendingPathComponent("Composite.mp4")
         let gif = folder.appendingPathComponent("Composite.gif")
         try await VideoEditorSelfTest.writeBands(to: bands)
+        try await checking("Camera late-success and wait lifecycle") {
+            try await checkCameraLateSuccess(bands: bands, folder: folder)
+        }
+        try await checking("Interrupted screen-only recovery") {
+            try await checkInterruptedScreenRecovery(bands: bands, folder: folder)
+        }
         try await RecordingQualitySelfTest.run(folder: folder, still: bands)
         try await checking("Static-screen camera test") { try await checkStaticScreenCamera(bands: bands, folder: folder) }
         try await checkStyles(bands: bands, folder: folder)
@@ -557,5 +563,489 @@ enum RecordingSelfTest {
             throw RecordingFailure("A late camera callback changed the reported recovery files.")
         }
         try files.removeItem(at: folder)
+    }
+
+    private static func waitUntil(timeout: Duration = .seconds(3),
+                                  _ condition: @escaping @MainActor () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !condition() && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
+    }
+
+    private static func testRecordingChoices(camera: Bool, position: RecordingCameraPosition = .bottomRight) -> RecordingChoices {
+        RecordingChoices(target: .display, gif: false, fps: 12, longestEdge: 1280, cursor: false,
+                         clickStyle: .off, highlight: RecordingHighlight(), quality: .automatic,
+                         systemAudio: false, microphone: false, camera: camera,
+                         cameraPosition: position, cameraSize: .medium, cameraShape: .rectangle,
+                         smartZoom: false, hideDesktopIcons: false)
+    }
+
+    private static func checkCameraLateSuccess(bands: URL, folder: URL) async throws {
+        let fm = FileManager.default
+        let suite = "RecordingLateCameraTest-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let recoveryRoot = folder.appendingPathComponent("LateCameraRecovery", isDirectory: true)
+        func reopenedSources() -> [URL] { CameraSourceRecovery(root: recoveryRoot, defaults: defaults).folders }
+        func canonical(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
+
+        // 1. Standalone RecordingCamera: a timeout must not poison a late clean finish.
+        do {
+            let camera = RecordingCamera(url: bands, targetEdge: 320)
+            let output = AVCaptureMovieFileOutput()
+            camera.fileOutput(output, didStartRecordingTo: bands, from: [])
+            let requested = ProcessInfo.processInfo.systemUptime
+            do {
+                _ = try await camera.finish(requestedAt: requested, timeout: 0.04)
+                throw RecordingFailure("Camera finish should have timed out before the late callback.")
+            } catch let failure as CameraFailure where failure == .finishTimeout {}
+            guard camera.awaitsWriter else {
+                throw RecordingFailure("A camera finish timeout cleared awaitsWriter while the writer was still open.")
+            }
+            // Task cancellation during a second wait must also leave late success intact.
+            let cancelledWait = Task { try await camera.finish(requestedAt: requested, timeout: nil) }
+            try await Task.sleep(for: .milliseconds(15))
+            cancelledWait.cancel()
+            do {
+                _ = try await cancelledWait.value
+                throw RecordingFailure("Cancelled camera finish wait did not throw CancellationError.")
+            } catch is CancellationError {}
+            guard camera.awaitsWriter else {
+                throw RecordingFailure("Cancelling a camera wait cleared awaitsWriter while open.")
+            }
+            let alreadyCancelled = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await camera.finish(requestedAt: requested, timeout: 0.1)
+            }
+            do {
+                _ = try await alreadyCancelled.value
+                throw RecordingFailure("A camera wait cancelled before registration was accepted.")
+            } catch is CancellationError {}
+            // Start a live wait and deliver the late success while waiting.
+            let liveWait = Task { try await camera.finish(requestedAt: requested, timeout: 2) }
+            try await Task.sleep(for: .milliseconds(15))
+            camera.fileOutput(output, didFinishRecordingTo: bands, from: [], error: nil)
+            let clip = try await liveWait.value
+            let afterClose = try await camera.finish(requestedAt: requested, timeout: 0.04)
+            guard !camera.awaitsWriter, clip.url == bands, clip.interruption == nil,
+                  afterClose.url == bands, afterClose.interruption == nil else {
+                throw RecordingFailure("RecordingCamera rejected or corrupted a late clean close.")
+            }
+        }
+
+        // 2. Controller auto-accepts a late camera success while waiting past timeout.
+        do {
+            let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+            var exportedURL: URL?
+            var deliveredError: Error?
+            let controller = RecordingController(
+                onFinish: { url, _ in exportedURL = url; return true },
+                onError: { deliveredError = $0 },
+                onState: { _ in },
+                onSavingProgress: { _ in },
+                sourceRecovery: sources,
+                cameraFinishTimeout: 0.04,
+                discardTimeout: .milliseconds(80)
+            )
+            let (dir, camera) = try controller.beginSimulatedRun(
+                options: testRecordingChoices(camera: true),
+                movieSample: bands, cameraSample: bands, writerState: .writing
+            )
+            defer { try? fm.removeItem(at: dir) }
+            controller.simulateScreenWriterClosed(success: true)
+            guard await waitUntil({ controller.isWaitingForCamera }),
+                  fm.fileExists(atPath: dir.path), exportedURL == nil, deliveredError == nil else {
+                throw RecordingFailure("Controller did not enter Keep Waiting state when camera close was slow.")
+            }
+            camera?.fileOutput(AVCaptureMovieFileOutput(), didFinishRecordingTo: dir.appendingPathComponent("Camera.mov"), from: [], error: nil)
+            guard await waitUntil({ exportedURL != nil && !controller.isBusy }),
+                  let exported = exportedURL, exported.lastPathComponent == "With Camera.mp4",
+                  deliveredError == nil else {
+                throw RecordingFailure("Controller did not accept late camera success and export the composited video.")
+            }
+        }
+
+        // 3. Controller: Details -> Keep Waiting keeps waiting, then late close exports cleanly.
+        do {
+            let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+            var exportedURL: URL?
+            var deliveredError: Error?
+            var promptCount = 0
+            let controller = RecordingController(
+                onFinish: { url, _ in exportedURL = url; return true },
+                onError: { deliveredError = $0 },
+                onState: { _ in },
+                onSavingProgress: { _ in },
+                sourceRecovery: sources,
+                cameraFinishTimeout: 0.04,
+                chooseWaitAction: { _, _ in promptCount += 1; return .keepWaiting }
+            )
+            let (dir, camera) = try controller.beginSimulatedRun(
+                options: testRecordingChoices(camera: true),
+                movieSample: bands, cameraSample: bands, writerState: .writing
+            )
+            defer { try? fm.removeItem(at: dir) }
+            controller.simulateScreenWriterClosed(success: true)
+            guard await waitUntil({ controller.isWaitingForCamera }) else {
+                throw RecordingFailure("Controller did not enter camera wait state before Keep Waiting check.")
+            }
+            controller.stop()
+            guard promptCount == 1, controller.isWaitingForCamera, controller.isBusy,
+                  fm.fileExists(atPath: dir.path), deliveredError == nil else {
+                throw RecordingFailure("Choosing Keep Waiting ended the recording or touched its folder.")
+            }
+            camera?.fileOutput(AVCaptureMovieFileOutput(), didFinishRecordingTo: dir.appendingPathComponent("Camera.mov"), from: [], error: nil)
+            guard await waitUntil({ exportedURL != nil && !controller.isBusy }),
+                  exportedURL?.lastPathComponent == "With Camera.mp4", deliveredError == nil else {
+                throw RecordingFailure("Late camera success after Keep Waiting did not export cleanly.")
+            }
+        }
+
+        // 4. Controller: Details -> Keep Recovery Folder while camera writer is still open keeps files in place and discoverable across restart.
+        do {
+            let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+            var exportedURL: URL?
+            var deliveredError: Error?
+            let controller = RecordingController(
+                onFinish: { url, _ in exportedURL = url; return true },
+                onError: { deliveredError = $0 },
+                onState: { _ in },
+                onSavingProgress: { _ in },
+                sourceRecovery: sources,
+                cameraFinishTimeout: 0.04,
+                chooseWaitAction: { _, _ in .keepRecoveryFolder }
+            )
+            let (dir, camera) = try controller.beginSimulatedRun(
+                options: testRecordingChoices(camera: true),
+                movieSample: bands, cameraSample: bands, writerState: .writing
+            )
+            defer { try? fm.removeItem(at: dir) }
+            controller.simulateScreenWriterClosed(success: true)
+            guard await waitUntil({ controller.isWaitingForCamera }) else {
+                throw RecordingFailure("Controller did not enter camera wait state before Keep Recovery Folder check.")
+            }
+            controller.stop()
+            guard !controller.isBusy, exportedURL == nil,
+                  let recovery = deliveredError as? RecordingRecoveryError,
+                  canonical(recovery.folder) == canonical(dir),
+                  fm.fileExists(atPath: dir.appendingPathComponent("Recording.mp4").path),
+                  fm.fileExists(atPath: dir.appendingPathComponent("Camera.mov").path),
+                  reopenedSources().map(canonical).contains(canonical(dir)) else {
+                throw RecordingFailure("Keep Recovery Folder moved, deleted, or failed to register an open camera session.")
+            }
+            let completed = CaptureRecovery(root: folder.appendingPathComponent("CompletedLate"), defaults: defaults)
+            let history = CaptureLibrary(storageDirectory: folder.appendingPathComponent("HistoryLate"), defaults: defaults)
+            guard completed.files.isEmpty, history.entries.isEmpty else {
+                throw RecordingFailure("Open camera recovery folder appeared as a completed capture.")
+            }
+            // A late callback after Keep Recovery Folder must leave the recovery folder intact.
+            camera?.fileOutput(AVCaptureMovieFileOutput(), didFinishRecordingTo: dir.appendingPathComponent("Camera.mov"), from: [], error: nil)
+            try await Task.sleep(for: .milliseconds(30))
+            guard fm.fileExists(atPath: dir.appendingPathComponent("Camera.mov").path),
+                  reopenedSources().map(canonical).contains(canonical(dir)) else {
+                throw RecordingFailure("Late camera callback altered a kept recovery folder.")
+            }
+        }
+
+        // 5. Controller: late camera success arriving while Keep Recovery Folder prompt is open wins over recovery fallback.
+        do {
+            let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+            var exportedURL: URL?
+            var deliveredError: Error?
+            var cameraRef: RecordingCamera?
+            var cameraFile: URL?
+            let controller = RecordingController(
+                onFinish: { url, _ in exportedURL = url; return true },
+                onError: { deliveredError = $0 },
+                onState: { _ in },
+                onSavingProgress: { _ in },
+                sourceRecovery: sources,
+                cameraFinishTimeout: 0.04,
+                chooseWaitAction: { _, _ in
+                    if let cameraFile {
+                        cameraRef?.fileOutput(AVCaptureMovieFileOutput(), didFinishRecordingTo: cameraFile, from: [], error: nil)
+                    }
+                    return .keepRecoveryFolder
+                }
+            )
+            let (dir, camera) = try controller.beginSimulatedRun(
+                options: testRecordingChoices(camera: true),
+                movieSample: bands, cameraSample: bands, writerState: .writing
+            )
+            defer { try? fm.removeItem(at: dir) }
+            cameraRef = camera
+            cameraFile = dir.appendingPathComponent("Camera.mov")
+            controller.simulateScreenWriterClosed(success: true)
+            guard await waitUntil({ controller.isWaitingForCamera }) else {
+                throw RecordingFailure("Controller did not enter camera wait state before race check.")
+            }
+            controller.stop()
+            guard await waitUntil({ exportedURL != nil && !controller.isBusy }),
+                  exportedURL?.lastPathComponent == "With Camera.mp4", deliveredError == nil else {
+                throw RecordingFailure("A late camera close during the wait prompt was discarded instead of exported.")
+            }
+        }
+
+        // 6. Controller: Discard/Quit during camera wait waits for writer close before deleting, then returns CancellationError.
+        do {
+            let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+            var deliveredError: Error?
+            let controller = RecordingController(
+                onFinish: { _, _ in throw RecordingFailure("Unexpected import during discard.") },
+                onError: { deliveredError = $0 },
+                onState: { _ in },
+                onSavingProgress: { _ in },
+                sourceRecovery: sources,
+                cameraFinishTimeout: 0.04,
+                discardTimeout: .seconds(2)
+            )
+            let (dir, camera) = try controller.beginSimulatedRun(
+                options: testRecordingChoices(camera: true),
+                movieSample: bands, cameraSample: bands, writerState: .writing
+            )
+            defer { try? fm.removeItem(at: dir) }
+            controller.simulateScreenWriterClosed(success: true)
+            guard await waitUntil({ controller.isWaitingForCamera }) else {
+                throw RecordingFailure("Controller did not enter camera wait state before discard check.")
+            }
+            controller.cancel()
+            try await Task.sleep(for: .milliseconds(40))
+            guard controller.isBusy, deliveredError == nil, fm.fileExists(atPath: dir.path) else {
+                throw RecordingFailure("Discard deleted or exited before the open camera writer closed.")
+            }
+            camera?.fileOutput(AVCaptureMovieFileOutput(), didFinishRecordingTo: dir.appendingPathComponent("Camera.mov"), from: [], error: nil)
+            guard await waitUntil({ !controller.isBusy && deliveredError != nil }),
+                  deliveredError is CancellationError, !fm.fileExists(atPath: dir.path) else {
+                throw RecordingFailure("Discard did not remove the folder cleanly after the camera writer closed.")
+            }
+        }
+
+        // 7. Controller: Discard/Quit during camera wait keeps files in place and discoverable when writer never closes.
+        do {
+            let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+            var deliveredError: Error?
+            let controller = RecordingController(
+                onFinish: { _, _ in throw RecordingFailure("Unexpected import during stuck discard.") },
+                onError: { deliveredError = $0 },
+                onState: { _ in },
+                onSavingProgress: { _ in },
+                sourceRecovery: sources,
+                cameraFinishTimeout: 0.04,
+                discardTimeout: .milliseconds(60)
+            )
+            let (dir, _) = try controller.beginSimulatedRun(
+                options: testRecordingChoices(camera: true),
+                movieSample: bands, cameraSample: bands, writerState: .writing
+            )
+            defer { try? fm.removeItem(at: dir) }
+            controller.simulateScreenWriterClosed(success: true)
+            guard await waitUntil({ controller.isWaitingForCamera }) else {
+                throw RecordingFailure("Controller did not enter camera wait state before stuck-discard check.")
+            }
+            controller.cancel()
+            guard await waitUntil({ !controller.isBusy && deliveredError != nil }),
+                  let recovery = deliveredError as? RecordingRecoveryError,
+                  canonical(recovery.folder) == canonical(dir),
+                  fm.fileExists(atPath: dir.appendingPathComponent("Camera.mov").path),
+                  reopenedSources().map(canonical).contains(canonical(dir)) else {
+                throw RecordingFailure("Stuck discard deleted, moved, or lost discoverability for an open camera writer.")
+            }
+        }
+
+        // 8. Controller: camera times out while screen is still stopping, then closes cleanly before screen finishes.
+        do {
+            let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+            var exportedURL: URL?
+            var deliveredError: Error?
+            let controller = RecordingController(
+                onFinish: { url, _ in exportedURL = url; return true },
+                onError: { deliveredError = $0 },
+                onState: { _ in },
+                onSavingProgress: { _ in },
+                sourceRecovery: sources,
+                cameraFinishTimeout: 0.04
+            )
+            let (dir, camera) = try controller.beginSimulatedRun(
+                options: testRecordingChoices(camera: true),
+                movieSample: bands, cameraSample: bands, writerState: .writing
+            )
+            defer { try? fm.removeItem(at: dir) }
+            controller.simulateStopCamera()
+            try await Task.sleep(for: .milliseconds(70))
+            camera?.fileOutput(AVCaptureMovieFileOutput(), didFinishRecordingTo: dir.appendingPathComponent("Camera.mov"), from: [], error: nil)
+            guard await waitUntil({ camera?.awaitsWriter == false }) else {
+                throw RecordingFailure("Simulated late camera close did not settle before screen finish.")
+            }
+            controller.simulateScreenWriterClosed(success: true)
+            guard await waitUntil({ exportedURL != nil && !controller.isBusy }),
+                  exportedURL?.lastPathComponent == "With Camera.mp4", deliveredError == nil else {
+                throw RecordingFailure("Late camera success settled before screen finish was not accepted.")
+            }
+        }
+    }
+
+    private static func checkInterruptedScreenRecovery(bands: URL, folder: URL) async throws {
+        let fm = FileManager.default
+        let suite = "RecordingScreenRecoveryTest-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let recoveryRoot = folder.appendingPathComponent("InterruptedRecovery", isDirectory: true)
+        func canonical(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
+        func reopenedSources() -> [URL] { CameraSourceRecovery(root: recoveryRoot, defaults: defaults).folders }
+        let completed = CaptureRecovery(root: folder.appendingPathComponent("CompletedInterrupted"), defaults: defaults)
+        let history = CaptureLibrary(storageDirectory: folder.appendingPathComponent("HistoryInterrupted"), defaults: defaults)
+
+        // 1. 2x2 interruption matrix: camera=false/true x writerStillOpen=false/true.
+        for cameraEnabled in [false, true] {
+            for writerStillOpen in [false, true] {
+                let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+                var retained: URL?
+                let controller = RecordingController(
+                    onFinish: { _, _ in throw RecordingFailure("Unexpected import during interrupted recording.") },
+                    onError: { retained = ($0 as? RecordingRecoveryError)?.folder },
+                    onState: { _ in },
+                    onSavingProgress: { _ in },
+                    sourceRecovery: sources
+                )
+                let (dir, camera) = try controller.beginSimulatedRun(
+                    options: testRecordingChoices(camera: cameraEnabled),
+                    movieSample: bands,
+                    cameraSample: cameraEnabled ? bands : nil,
+                    writerState: writerStillOpen ? .writing : .failed
+                )
+                defer {
+                    try? fm.removeItem(at: dir)
+                    if let retained { try? fm.removeItem(at: retained) }
+                }
+                if cameraEnabled && !writerStillOpen {
+                    camera?.fileOutput(AVCaptureMovieFileOutput(), didFinishRecordingTo: dir.appendingPathComponent("Camera.mov"), from: [], error: nil)
+                    _ = await waitUntil { camera?.awaitsWriter == false }
+                }
+                let inode = try fm.attributesOfItem(atPath: dir.appendingPathComponent("Recording.mp4").path)[.systemFileNumber] as? NSNumber
+                controller.simulateInterruptedEnd(error: RecordingFailure("Simulated writer interruption."))
+                guard let retained else {
+                    throw RecordingFailure("No recovery error delivered for camera=\(cameraEnabled) open=\(writerStillOpen).")
+                }
+                let storedMovie = retained.appendingPathComponent("Recording.mp4")
+                guard fm.fileExists(atPath: storedMovie.path),
+                      reopenedSources().map(canonical).contains(canonical(retained)),
+                      completed.files.isEmpty, history.entries.isEmpty else {
+                    throw RecordingFailure("Interrupted recording (camera=\(cameraEnabled), open=\(writerStillOpen)) was not discoverable after restart.")
+                }
+                if writerStillOpen {
+                    guard canonical(retained) == canonical(dir) else {
+                        throw RecordingFailure("An open writer folder (camera=\(cameraEnabled)) was moved before closing.")
+                    }
+                } else {
+                    guard canonical(retained) != canonical(dir), !fm.fileExists(atPath: dir.path),
+                          let inode, try fm.attributesOfItem(atPath: storedMovie.path)[.systemFileNumber] as? NSNumber == inode else {
+                        throw RecordingFailure("A closed interrupted folder (camera=\(cameraEnabled)) did not move intact to durable recovery.")
+                    }
+                }
+            }
+        }
+
+        // 2. Screen-only waitForFile: Keep Waiting stays active, Keep Recovery Folder retains in place without move/delete.
+        do {
+            let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+            var choice = RecordingController.WaitChoice.keepWaiting
+            var deliveredError: Error?
+            let controller = RecordingController(
+                onFinish: { _, _ in throw RecordingFailure("Unexpected import while screen writer is open.") },
+                onError: { deliveredError = $0 },
+                onState: { _ in },
+                onSavingProgress: { _ in },
+                sourceRecovery: sources,
+                fileWaitTimeout: .milliseconds(40),
+                chooseWaitAction: { _, _ in choice }
+            )
+            let (dir, _) = try controller.beginSimulatedRun(
+                options: testRecordingChoices(camera: false),
+                movieSample: bands, writerState: .writing, startWaitForFile: true
+            )
+            defer { try? fm.removeItem(at: dir) }
+            guard await waitUntil({ controller.isWaitingForFile }) else {
+                throw RecordingFailure("Screen-only recording did not enter Waiting for the file state.")
+            }
+            controller.stop()
+            guard controller.isBusy, controller.isWaitingForFile, deliveredError == nil, fm.fileExists(atPath: dir.path) else {
+                throw RecordingFailure("Keep Waiting ended an open screen-only recording.")
+            }
+            choice = .keepRecoveryFolder
+            controller.stop()
+            guard !controller.isBusy, let recovery = deliveredError as? RecordingRecoveryError,
+                  canonical(recovery.folder) == canonical(dir),
+                  fm.fileExists(atPath: dir.appendingPathComponent("Recording.mp4").path),
+                  reopenedSources().map(canonical).contains(canonical(dir)) else {
+                throw RecordingFailure("Keep Recovery Folder lost or moved an open screen-only recording.")
+            }
+        }
+
+        // 3. Screen-only waitForFile + cancel() (Discard/Quit) while writer is still open must NOT delete or move the folder.
+        do {
+            let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+            var deliveredError: Error?
+            let controller = RecordingController(
+                onFinish: { _, _ in throw RecordingFailure("Unexpected import during open screen discard.") },
+                onError: { deliveredError = $0 },
+                onState: { _ in },
+                onSavingProgress: { _ in },
+                sourceRecovery: sources,
+                fileWaitTimeout: .milliseconds(40)
+            )
+            let (dir, _) = try controller.beginSimulatedRun(
+                options: testRecordingChoices(camera: false),
+                movieSample: bands, writerState: .writing, startWaitForFile: true
+            )
+            defer { try? fm.removeItem(at: dir) }
+            guard await waitUntil({ controller.isWaitingForFile }) else {
+                throw RecordingFailure("Screen-only recording did not enter waiting state before cancel check.")
+            }
+            controller.cancel()
+            guard !controller.isBusy, let recovery = deliveredError as? RecordingRecoveryError,
+                  canonical(recovery.folder) == canonical(dir),
+                  fm.fileExists(atPath: dir.appendingPathComponent("Recording.mp4").path),
+                  reopenedSources().map(canonical).contains(canonical(dir)) else {
+                throw RecordingFailure("Discarding an open screen-only recording deleted, moved, or lost its recovery link.")
+            }
+        }
+
+        // 4. Normal Stop producing an unreadable non-empty screen file reports a failure and retains durable recovery.
+        do {
+            let sources = CameraSourceRecovery(root: recoveryRoot, defaults: defaults)
+            var deliveredError: Error?
+            let controller = RecordingController(
+                onFinish: { _, _ in throw RecordingFailure("Unreadable movie should not import.") },
+                onError: { deliveredError = $0 },
+                onState: { _ in },
+                onSavingProgress: { _ in },
+                sourceRecovery: sources
+            )
+            let corrupt = folder.appendingPathComponent("Corrupt.mp4")
+            try Data([0x00, 0x01, 0x02, 0x03]).write(to: corrupt)
+            let (dir, _) = try controller.beginSimulatedRun(
+                options: testRecordingChoices(camera: false),
+                movieSample: corrupt, writerState: .writing
+            )
+            var retainedFolder: URL?
+            defer {
+                try? fm.removeItem(at: dir)
+                if let retainedFolder { try? fm.removeItem(at: retainedFolder) }
+            }
+            controller.simulateScreenWriterClosed(success: true)
+            guard await waitUntil({ !controller.isBusy && deliveredError != nil }),
+                  let recovery = deliveredError as? RecordingRecoveryError else {
+                throw RecordingFailure("An unreadable screen recording after Stop did not produce a recovery error.")
+            }
+            retainedFolder = recovery.folder
+            guard !(recovery.localizedDescription.contains("CancellationError")),
+                  recovery.localizedDescription.contains("readable movie"),
+                  canonical(recovery.folder) != canonical(dir),
+                  reopenedSources().map(canonical).contains(canonical(recovery.folder)) else {
+                throw RecordingFailure("Unreadable screen movie was reported as cancellation or lost durable recovery.")
+            }
+        }
     }
 }

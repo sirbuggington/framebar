@@ -215,13 +215,13 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let sources = CameraSourceRecovery.shared.folders
         for folder in sources {
-            var title = "Show Recovered Camera Sources in Finder…"
+            var title = "Show Recovered Recording Files in Finder…"
             if sources.count > 1 {
                 let created = try? folder.resourceValues(forKeys: [.creationDateKey]).creationDate
                 let label = created?.formatted(date: .abbreviated, time: .standard) ?? folder.lastPathComponent
-                title = "Show Camera Sources from " + label + " in Finder…"
+                title = "Show Recording Files from " + label + " in Finder…"
             }
-            let item = NSMenuItem(title: title, action: #selector(revealCameraSources(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: title, action: #selector(revealRecordingSources(_:)), keyEquivalent: "")
             item.representedObject = folder
             item.target = self
             menu.addItem(item)
@@ -569,7 +569,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task { await recoverMovie(url, error: nil, progress: .silent) }
     }
 
-    @objc private func revealCameraSources(_ sender: NSMenuItem) {
+    @objc private func revealRecordingSources(_ sender: NSMenuItem) {
         guard let folder = sender.representedObject as? URL,
               CameraSourceRecovery.shared.folders.contains(folder) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([folder])

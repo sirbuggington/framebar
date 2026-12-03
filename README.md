@@ -20,7 +20,7 @@ Click the menu-bar icon to show the capture bar, including while recording. You 
 | Annotation | Mark up, crop, resize, rotate, compose images, change backgrounds, and export a flattened PNG. A solid redaction covers sensitive pixels. Editable projects and the original history entry retain the original pixels. To remove the original, move that entry to the Trash. |
 | Floating references | Pin a screenshot, resize it, change opacity, or lock it to click through. Unlock Floating Screenshots in the menu bar restores interaction. |
 | Recording | Choose an area, window, or display, MP4 or GIF, frame rate, resolution, pointer, and click highlights. Microphone, computer audio, and camera are opt-in. Stop using the visible recording controls. |
-| Video editing | Trim, mute, add a background, set an aspect ratio, and add a manual or timed zoom. To use Follow clicks, turn on Save click positions before recording an MP4 and click inside the recorded area. Adjust zoom-motion blur, background and shadow, then export a new MP4 or GIF. |
+| Video editing | Trim, mute, add a background, set an aspect ratio, and add a manual or timed zoom. To use Follow clicks, turn on Save click positions before recording an MP4 and click inside the recorded area. Follow clicks keeps nearby controls steady, widens for quick jumps between targets, and eases back during pauses. Adjust motion blur, background and shadow, then export a new MP4 or GIF. |
 | History | Browse and filter saved captures. Retention defaults to 30 days and is adjustable. Moving a capture to the Trash includes its private click-position file. |
 
 ## Privacy and free sharing

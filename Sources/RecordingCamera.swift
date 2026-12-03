@@ -65,6 +65,8 @@ enum RecordingClock {
 
 /// Records video only. ScreenCaptureKit handles microphone access separately.
 final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @unchecked Sendable {
+    // Read and written only on the camera queue, including cancellation before registration.
+    private final class WaitToken: @unchecked Sendable { var cancelled = false }
     private let queue = DispatchQueue(label: "recording.camera")
     private let session = AVCaptureSession()
     private let output = AVCaptureMovieFileOutput()
@@ -72,6 +74,7 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
     private let targetEdge: Int
     private var startReply: CheckedContinuation<Void, Error>?
     private var stopReply: CheckedContinuation<RecordingCameraClip, Error>?
+    private var stopToken: WaitToken?
     private var began: TimeInterval?
     private var requestedAt: TimeInterval = 0
     private var result: Result<RecordingCameraClip, Error>?
@@ -79,7 +82,8 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
     private let writerLock = NSLock()
     private var abortRequested = false
     private var writerPending = false
-    private var afterWriter: (() -> Void)?
+    private var writerFinished = false
+    private var afterWriter: [() -> Void] = []
 
     var awaitsWriter: Bool {
         writerLock.lock()
@@ -89,14 +93,14 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
 
     func whenWriterCloses(_ body: @escaping () -> Void) {
         writerLock.lock()
-        if writerPending { afterWriter = body; writerLock.unlock() }
+        if writerPending { afterWriter.append(body); writerLock.unlock() }
         else { writerLock.unlock(); body() }
     }
 
     private func claimWriter() -> Bool {
         writerLock.lock()
         defer { writerLock.unlock() }
-        guard !abortRequested else { return false }
+        guard !abortRequested, !writerFinished else { return false }
         writerPending = true
         return true
     }
@@ -183,21 +187,59 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
         }
     }
 
-    func finish(requestedAt requested: TimeInterval) async throws -> RecordingCameraClip {
-        return try await withCheckedThrowingContinuation { continuation in
+    func currentResult(requestedAt requested: TimeInterval) async -> Result<RecordingCameraClip, Error>? {
+        await withCheckedContinuation { continuation in
             queue.async {
-                if let result = self.result { continuation.resume(with: result.map { $0.atRequestedStop(requested) }); return }
-                self.stopReply = continuation
-                self.stopping = true
-                if self.startReply == nil && self.began == nil {
-                    self.complete(.failure(CameraFailure.noSamples))
-                    return
+                continuation.resume(returning: self.result?.map { $0.atRequestedStop(requested) })
+            }
+        }
+    }
+
+    func finish(requestedAt requested: TimeInterval, timeout: TimeInterval? = 12) async throws -> RecordingCameraClip {
+        let token = WaitToken()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    if let result = self.result {
+                        continuation.resume(with: result.map { $0.atRequestedStop(requested) })
+                        return
+                    }
+                    if token.cancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    if let previous = self.stopReply {
+                        previous.resume(throwing: CancellationError())
+                        self.stopReply = nil
+                        self.stopToken = nil
+                    }
+                    self.stopToken = token
+                    self.stopReply = continuation
+                    self.stopping = true
+                    if self.startReply == nil && self.began == nil && !self.awaitsWriter {
+                        self.complete(.failure(CameraFailure.noSamples))
+                        return
+                    }
+                    if self.output.isRecording { self.output.stopRecording() }
+                    // A slow writer close must not poison a late success; keep
+                    // result unset so the finish callback can still succeed.
+                    if let timeout {
+                        self.queue.asyncAfter(deadline: .now() + max(0, timeout)) {
+                            guard self.stopToken === token, let reply = self.stopReply else { return }
+                            self.stopToken = nil
+                            self.stopReply = nil
+                            reply.resume(throwing: CameraFailure.finishTimeout)
+                        }
+                    }
                 }
-                if self.output.isRecording { self.output.stopRecording() }
-                self.queue.asyncAfter(deadline: .now() + 12) {
-                    guard self.stopReply != nil else { return }
-                    self.complete(.failure(CameraFailure.finishTimeout))
-                }
+            }
+        } onCancel: {
+            queue.async {
+                token.cancelled = true
+                guard self.stopToken === token, let reply = self.stopReply else { return }
+                self.stopToken = nil
+                self.stopReply = nil
+                reply.resume(throwing: CancellationError())
             }
         }
     }
@@ -214,6 +256,9 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
                     from connections: [AVCaptureConnection]) {
         let timestamp = ProcessInfo.processInfo.systemUptime
         let elapsed = output.recordedDuration
+        writerLock.lock()
+        if !abortRequested && !writerFinished { writerPending = true }
+        writerLock.unlock()
         queue.async {
             guard self.result == nil else {
                 if self.output.isRecording { self.output.stopRecording() }
@@ -230,12 +275,13 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
                     from connections: [AVCaptureConnection], error: Error?) {
         let ended = ProcessInfo.processInfo.systemUptime
         writerLock.lock()
+        writerFinished = true
         writerPending = false
-        let cleanup = afterWriter
-        afterWriter = nil
+        let cleanups = afterWriter
+        afterWriter.removeAll()
         writerLock.unlock()
         queue.async {
-            defer { cleanup?() }
+            defer { cleanups.forEach { $0() } }
             self.complete(Result { try .finished(url: outputFileURL, began: self.began, ended: ended,
                                                   stopping: self.stopping, error: error) })
         }
@@ -250,6 +296,7 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
             startReply.resume(with: value.map { _ in () })
             self.startReply = nil
         }
+        stopToken = nil
         stopReply?.resume(with: value)
         stopReply = nil
     }

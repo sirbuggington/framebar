@@ -27,7 +27,11 @@ struct VideoCursorSidecar: Decodable {
             .sorted { $0.time < $1.time }
         // A double-click belongs to one gesture and should not shake the camera.
         var retained: [RecordingClick] = []
-        for click in sorted where retained.last.map({ click.time - $0.time >= 0.25 }) ?? true { retained.append(click) }
+        for click in sorted {
+            if let previous = retained.last, click.time - previous.time < 0.25,
+               hypot(click.x - previous.x, click.y - previous.y) <= 0.003 { continue }
+            retained.append(click)
+        }
         return retained
     }
 

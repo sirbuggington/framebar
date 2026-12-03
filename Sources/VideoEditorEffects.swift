@@ -9,16 +9,20 @@ final class VideoEffectsInstruction: NSObject, AVVideoCompositionInstructionProt
     let passthroughTrackID = kCMPersistentTrackID_Invalid
     let requiredSourceTrackIDs: [NSValue]?
     let layer: AVVideoCompositionLayerInstruction
+    let trackCoverage: VideoTrackCoverage
     let naturalSize: CGSize
     let canvas: CGRect
     let picture: CGRect
     let backdrop: CIImage
+    private let clipDuration: Double
     let exposure: Double
 
-    init(layer: AVVideoCompositionLayerInstruction, range: CMTimeRange, source: CGSize, canvas: CGSize,
+    init(layer: AVVideoCompositionLayerInstruction, range: CMTimeRange, duration: Double, coverage: VideoTrackCoverage, source: CGSize, canvas: CGSize,
          picture: CGRect, color: CGColor, gradientEnd: CGColor?, shadow: CGFloat, exposure: Double) {
         self.layer = layer
+        self.trackCoverage = coverage
         timeRange = range
+        clipDuration = duration
         naturalSize = source
         self.canvas = CGRect(origin: .zero, size: canvas)
         self.picture = CGRect(x: picture.minX, y: canvas.height - picture.maxY, width: picture.width, height: picture.height)
@@ -44,7 +48,7 @@ final class VideoEffectsInstruction: NSObject, AVVideoCompositionInstructionProt
 
     /// AVFoundation uses upper-left video coordinates. Core Image uses lower-left coordinates.
     private func transform(at seconds: Double, inputSize: CGSize) -> CGAffineTransform {
-        let clamped = min(max(0, seconds), max(0, timeRange.duration.seconds - 1.0 / 60000))
+        let clamped = min(max(0, seconds), max(0, clipDuration - 1.0 / 60000))
         let time = CMTime(seconds: clamped, preferredTimescale: 60000)
         var a = CGAffineTransform.identity, b = CGAffineTransform.identity
         var range = CMTimeRange.invalid
@@ -82,6 +86,32 @@ final class VideoEffectsInstruction: NSObject, AVVideoCompositionInstructionProt
         }
         return foreground.cropped(to: picture).composited(over: backdrop).cropped(to: canvas)
     }
+
+}
+
+/// Non-empty composition time ranges covered by a video track, used to distinguish
+/// legitimate audio-only gaps from a missing source frame.
+struct VideoTrackCoverage: Sendable, Equatable {
+    let mediaRanges: [CMTimeRange]
+
+    init(mediaRanges: [CMTimeRange]) {
+        self.mediaRanges = mediaRanges.filter {
+            $0.isValid && !$0.isIndefinite && !$0.isEmpty && $0.duration > .zero
+        }
+    }
+
+    init(segments: [AVAssetTrackSegment]) {
+        self.init(mediaRanges: segments.compactMap { $0.isEmpty ? nil : $0.timeMapping.target })
+    }
+
+    static func load(for track: AVAssetTrack) async throws -> Self {
+        Self(segments: try await track.load(.segments))
+    }
+
+    func isEmptyInterval(at time: CMTime) -> Bool {
+        guard !mediaRanges.isEmpty, time.isValid, time.isNumeric else { return false }
+        return !mediaRanges.contains { $0.containsTime(time) }
+    }
 }
 
 final class VideoEffectsCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
@@ -96,15 +126,31 @@ final class VideoEffectsCompositor: NSObject, AVVideoCompositing, @unchecked Sen
 
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
 
+    static func allowsEmptyBackdrop(trackID: CMPersistentTrackID, sourceTrackIDs: [NSNumber],
+                                    compositionTime: CMTime, coverage: VideoTrackCoverage) -> Bool {
+        guard !sourceTrackIDs.contains(NSNumber(value: trackID)) else { return false }
+        return coverage.isEmptyInterval(at: compositionTime)
+    }
+
     func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
         autoreleasepool {
             guard let instruction = request.videoCompositionInstruction as? VideoEffectsInstruction,
-                  let source = request.sourceFrame(byTrackID: instruction.layer.trackID),
                   let output = request.renderContext.newPixelBuffer() else {
                 request.finish(with: VideoEditError.missingVideo)
                 return
             }
-            let result = instruction.render(source: CIImage(cvPixelBuffer: source), seconds: request.compositionTime.seconds)
+            let result: CIImage
+            if let source = request.sourceFrame(byTrackID: instruction.layer.trackID) {
+                result = instruction.render(source: CIImage(cvPixelBuffer: source), seconds: request.compositionTime.seconds)
+            } else if Self.allowsEmptyBackdrop(trackID: instruction.layer.trackID,
+                                               sourceTrackIDs: request.sourceTrackIDs,
+                                               compositionTime: request.compositionTime,
+                                               coverage: instruction.trackCoverage) {
+                result = instruction.backdrop
+            } else {
+                request.finish(with: VideoEditError.missingVideo)
+                return
+            }
             let w = CGFloat(CVPixelBufferGetWidth(output)), h = CGFloat(CVPixelBufferGetHeight(output))
             let scaled = result.transformed(by: CGAffineTransform(scaleX: w / instruction.canvas.width, y: h / instruction.canvas.height))
             context.render(scaled, to: output, bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: colorSpace)

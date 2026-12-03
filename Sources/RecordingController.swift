@@ -100,6 +100,7 @@ struct RecordingStreamStartup {
 
 @MainActor
 final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDelegate {
+    enum WaitChoice { case keepWaiting, keepRecoveryFolder }
     private enum Phase { case selecting, preparing, starting, recording, stopping, exporting, importing, discarding }
     private enum Target {
         case display(SCDisplay, CGRect?)
@@ -114,18 +115,21 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         var output: SCRecordingOutput?
         var camera: RecordingCamera?
         var cameraResult: Task<RecordingCameraClip, Error>?
+        var cameraStopRequestedAt: TimeInterval?
         var indicator: RecordingIndicator?
         var progressDisplay = MovieProgressDisplay()
         var subject: RecordingClicks.Subject?
         var clicks: RecordingClicks?
         var startUptime = ProcessInfo.processInfo.systemUptime
         var stopRequested = false
+        var didRecord = false
         var startup = RecordingStreamStartup()
         var transportStopIssued = false
         var cameraEdge: Int?
         var writer = RecordingWriterState.idle
         var discard = false
         var waitingForFile = false
+        var waitingForCamera = false
         var announced = false
         var interruption: Error?
         var permissionError: Error?
@@ -144,14 +148,31 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     private let onError: (Error) -> Void
     private let onState: (Bool) -> Void
     private let onSavingProgress: (Int?) -> Void
+    private let sourceRecovery: CameraSourceRecovery
+    private let cameraFinishTimeout: TimeInterval
+    private let discardTimeout: Duration
+    private let fileWaitTimeout: Duration
+    private let chooseWaitAction: ((String, String) -> WaitChoice)?
     var isBusy: Bool { choosing || active != nil }
+    var isWaitingForCamera: Bool { active?.waitingForCamera == true }
+    var isWaitingForFile: Bool { active?.waitingForFile == true }
 
     init(onFinish: @escaping (URL, MovieProgress) async throws -> Bool, onError: @escaping (Error) -> Void,
-         onState: @escaping (Bool) -> Void, onSavingProgress: @escaping (Int?) -> Void) {
+         onState: @escaping (Bool) -> Void, onSavingProgress: @escaping (Int?) -> Void,
+         sourceRecovery: CameraSourceRecovery? = nil,
+         cameraFinishTimeout: TimeInterval = 12,
+         discardTimeout: Duration = .seconds(15),
+         fileWaitTimeout: Duration = .seconds(20),
+         chooseWaitAction: ((String, String) -> WaitChoice)? = nil) {
         self.onFinish = onFinish
         self.onError = onError
         self.onState = onState
         self.onSavingProgress = onSavingProgress
+        self.sourceRecovery = sourceRecovery ?? .shared
+        self.cameraFinishTimeout = cameraFinishTimeout
+        self.discardTimeout = discardTimeout
+        self.fileWaitTimeout = fileWaitTimeout
+        self.chooseWaitAction = chooseWaitAction
     }
 
     func showOptions() {
@@ -185,8 +206,12 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         case .stopping:
             if run.waitingForFile { showRecoveryChoices(run) }
         case .exporting:
-            // The untouched screen movie is still available if encoding is cancelled.
-            run.finish?.cancel()
+            if run.waitingForCamera {
+                showCameraWaitChoices(run)
+            } else if run.camera?.awaitsWriter != true {
+                // The untouched screen movie is still available if encoding is cancelled.
+                run.finish?.cancel()
+            }
         case .importing, .discarding:
             break
         }
@@ -197,7 +222,12 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         guard let run = active else { return }
         guard run.phase != .discarding else { return }
         run.discard = true
-        if run.phase == .exporting || run.phase == .importing { run.finish?.cancel(); return }
+        if run.phase == .exporting || run.phase == .importing {
+            run.waitingForCamera = false
+            run.cameraResult?.cancel()
+            run.finish?.cancel()
+            return
+        }
         if run.writer.awaitingWriter {
             run.stopRequested = true
             if run.waitingForFile {
@@ -212,6 +242,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             if NSApp.modalWindow != nil { NSApp.abortModal() }
         }
         run.prepare?.cancel()
+        run.cameraResult?.cancel()
         run.finish?.cancel()
         end(run, error: CancellationError())
     }
@@ -386,6 +417,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         guard run.phase == .starting, run.startup.ready(writer: run.writer, stopping: run.stopRequested) else { return }
         run.timeout?.cancel()
         run.phase = .recording
+        run.didRecord = true
         run.announced = true
         onState(true)
         run.indicator?.running()
@@ -423,16 +455,10 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             camera.preventNewRecording()
             LocalDiagnostics.shared.record(.cameraFinishing)
             let requested = ProcessInfo.processInfo.systemUptime
+            run.cameraStopRequestedAt = requested
+            let timeout = cameraFinishTimeout
             run.cameraResult = Task {
-                do {
-                    let clip = try await camera.finish(requestedAt: requested)
-                    LocalDiagnostics.shared.record(.cameraFinished)
-                    if let interruption = clip.interruption { LocalDiagnostics.shared.record(.cameraCaptureFailed, error: interruption.error) }
-                    return clip
-                } catch {
-                    LocalDiagnostics.shared.record(.cameraCaptureFailed, error: error)
-                    throw error
-                }
+                try await camera.finish(requestedAt: requested, timeout: timeout)
             }
         }
     }
@@ -467,8 +493,9 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
 
     private func waitForFile(_ run: Run) {
         run.timeout?.cancel()
+        let timeout = fileWaitTimeout
         run.timeout = Task {
-            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            do { try await Task.sleep(for: timeout) } catch { return }
             guard active === run else { return }
             if run.writer.isTerminal && run.startup.pending {
                 end(run, error: RecordingFailure("macOS did not confirm that screen recording started."), recover: true)
@@ -486,15 +513,96 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         }
     }
 
-    private func showRecoveryChoices(_ run: Run) {
+    private func promptWaitAction(title: String, message: String,
+                                  dismissWhen: ((@escaping () -> Void) -> Void)? = nil) -> WaitChoice {
+        if let chooseWaitAction {
+            return chooseWaitAction(title, message)
+        }
         let alert = NSAlert()
-        alert.messageText = "Waiting for macOS to finish the recording"
-        alert.informativeText = "You can keep waiting, or close this recording and keep its private files for recovery."
+        alert.messageText = title
+        alert.informativeText = message
         alert.addButton(withTitle: "Keep Waiting")
         alert.addButton(withTitle: "Keep Recovery Folder")
+        let window = alert.window
+        dismissWhen? {
+            Task { @MainActor [weak window] in
+                guard let window, NSApp.modalWindow === window else { return }
+                NSApp.stopModal(withCode: .alertFirstButtonReturn)
+            }
+        }
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertSecondButtonReturn, active === run, run.writer.awaitingWriter else { return }
+        return alert.runModal() == .alertSecondButtonReturn ? .keepRecoveryFolder : .keepWaiting
+    }
+
+    private func showRecoveryChoices(_ run: Run) {
+        guard active === run, run.writer.awaitingWriter else { return }
+        let choice = promptWaitAction(
+            title: "Waiting for macOS to finish the recording",
+            message: "You can keep waiting, or close this recording and keep its private files for recovery."
+        )
+        guard choice == .keepRecoveryFolder, active === run, run.writer.awaitingWriter else { return }
         end(run, error: RecordingFailure("macOS did not confirm that the recording finished."), recover: true)
+    }
+
+    private func showCameraWaitChoices(_ run: Run) {
+        guard active === run, run.waitingForCamera, let camera = run.camera, camera.awaitsWriter else { return }
+        let choice = promptWaitAction(
+            title: "Waiting for the camera to finish",
+            message: "You can keep waiting for the camera video, or stop waiting and keep the private recording files for recovery.",
+            dismissWhen: { camera.whenWriterCloses($0) }
+        )
+        // Re-check writer state after modal closes so a late success always wins.
+        guard choice == .keepRecoveryFolder, active === run, run.waitingForCamera, camera.awaitsWriter else { return }
+        run.waitingForCamera = false
+        run.finish?.cancel()
+        run.cameraResult?.cancel()
+        LocalDiagnostics.shared.record(.cameraCaptureFailed, error: CameraFailure.finishTimeout)
+        end(run, error: RecordingFailure("The camera did not confirm that it finished writing."), recover: true)
+    }
+
+    private func awaitCamera(_ run: Run) async throws -> RecordingCameraClip {
+        guard let camera = run.camera, let initial = run.cameraResult else {
+            throw CameraFailure.noSamples
+        }
+        let requested = run.cameraStopRequestedAt ?? ProcessInfo.processInfo.systemUptime
+        let fullFrame = run.options.cameraPosition == .fullFrame
+        if camera.awaitsWriter {
+            run.indicator?.saving(fullFrame ? "Preparing camera video" : "Finishing camera", percent: nil, action: nil)
+        }
+        func accept(_ clip: RecordingCameraClip) -> RecordingCameraClip {
+            LocalDiagnostics.shared.record(.cameraFinished)
+            if let interruption = clip.interruption {
+                LocalDiagnostics.shared.record(.cameraCaptureFailed, error: interruption.error)
+            }
+            return clip
+        }
+        do {
+            return accept(try await initial.value)
+        } catch CameraFailure.finishTimeout {
+            guard active === run, !run.discard else { throw CancellationError() }
+            // Accept a late success that arrived after the initial timeout
+            // (for example, while the screen writer was still finishing).
+            if let settled = await camera.currentResult(requestedAt: requested) {
+                do { return accept(try settled.get()) }
+                catch {
+                    if !(error is CancellationError) { LocalDiagnostics.shared.record(.cameraCaptureFailed, error: error) }
+                    throw error
+                }
+            }
+            guard active === run, !run.discard else { throw CancellationError() }
+            run.waitingForCamera = true
+            run.indicator?.saving("Waiting for camera", percent: nil, action: "Details…")
+            defer { run.waitingForCamera = false }
+            do {
+                return accept(try await camera.finish(requestedAt: requested, timeout: nil))
+            } catch {
+                if !(error is CancellationError) { LocalDiagnostics.shared.record(.cameraCaptureFailed, error: error) }
+                throw error
+            }
+        } catch {
+            if !(error is CancellationError) { LocalDiagnostics.shared.record(.cameraCaptureFailed, error: error) }
+            throw error
+        }
     }
 
     nonisolated func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
@@ -536,7 +644,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         stopCamera(run)
         stopTransport(run)
         run.finish = Task {
-            if let camera = run.cameraResult { _ = try? await camera.value }
+            if !run.discard, let camera = run.cameraResult { _ = try? await camera.value }
             guard active === run else { return }
             end(run, error: run.discard ? CancellationError() : run.interruption, recover: !run.discard)
         }
@@ -583,7 +691,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         stopTransport(run)
         run.finish = Task {
             if run.discard {
-                if let camera = run.cameraResult { _ = try? await camera.value }
+                run.cameraResult?.cancel()
                 end(run, error: CancellationError())
                 return
             }
@@ -592,10 +700,25 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             let duration = try? await asset.load(.duration).seconds
             let tracks = try? await asset.loadTracks(withMediaType: .video)
             guard active === run else { return }
+            if run.discard {
+                run.cameraResult?.cancel()
+                end(run, error: CancellationError())
+                return
+            }
             guard let duration, duration.isFinite, duration > 0, let video = tracks?.first else {
-                if let camera = run.cameraResult { _ = try? await camera.value }
-                end(run, error: run.interruption ?? (run.stopRequested ? CancellationError() :
-                    RecordingFailure("The screen recording did not produce a readable movie.")), recover: !run.discard)
+                if !run.discard, let camera = run.cameraResult { _ = try? await camera.value }
+                guard active === run else { return }
+                let failure: Error
+                if run.discard {
+                    failure = CancellationError()
+                } else if let interruption = run.interruption {
+                    failure = interruption
+                } else if run.stopRequested && !run.didRecord && !Self.hasRecoverableFile(in: run.directory) {
+                    failure = CancellationError()
+                } else {
+                    failure = RecordingFailure("The screen recording did not produce a readable movie.")
+                }
+                end(run, error: failure, recover: !run.discard)
                 return
             }
             var result = run.movie
@@ -606,14 +729,15 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             var styled = false
             var cameraIssue: Error?
             var cameraEndedEarly = false
-            if let cameraResult = run.cameraResult {
+            if run.cameraResult != nil {
                 let fullFrame = run.options.cameraPosition == .fullFrame
-                let progress = saveProgress(run, title: fullFrame ? "Preparing camera video" : "Adding camera inset",
-                                            through: run.options.gif ? 0.55 : 0.94, action: fullFrame ? nil : "Keep MP4")
                 do {
-                    let camera = try await cameraResult.value
+                    let camera = try await awaitCamera(run)
                     cameraEndedEarly = camera.interruption != nil
                     try requireActive(run)
+                    if run.discard { end(run, error: CancellationError()); return }
+                    let progress = saveProgress(run, title: fullFrame ? "Preparing camera video" : "Adding camera inset",
+                                                through: run.options.gif ? 0.55 : 0.94, action: fullFrame ? nil : "Keep MP4")
                     let composite = run.directory.appendingPathComponent("With Camera.mp4")
                     LocalDiagnostics.shared.record(.cameraExporting)
                     do {
@@ -631,13 +755,23 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                     result = composite
                     styled = true
                 } catch {
-                    if fullFrame {
-                        end(run, error: run.discard ? CancellationError() :
-                            RecordingFailure("The full-frame camera video could not be created. " + error.localizedDescription),
-                            recover: !run.discard)
+                    guard active === run else { return }
+                    if run.discard {
+                        end(run, error: CancellationError())
                         return
                     }
-                    if !Task.isCancelled { cameraIssue = error }
+                    if run.camera?.awaitsWriter == true {
+                        end(run, error: RecordingFailure("The camera did not confirm that it finished writing."), recover: true)
+                        return
+                    }
+                    if fullFrame {
+                        end(run, error: RecordingFailure("The full-frame camera video could not be created. " + error.localizedDescription),
+                            recover: true)
+                        return
+                    }
+                    if !Task.isCancelled {
+                        cameraIssue = error is CancellationError ? CameraFailure.noSamples : error
+                    }
                 }
             }
             guard active === run else { return }
@@ -717,11 +851,12 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         if run.discard && !run.writer.awaitingWriter {
             run.phase = .discarding
             run.indicator?.set("Discarding recording…", action: nil)
+            let timeout = discardTimeout
             run.finish = Task {
                 let reply: Error
                 do {
                     if let camera = run.camera, camera.awaitsWriter {
-                        try await RecordingDiscard.afterWriterCloses(in: run.directory, register: camera.whenWriterCloses)
+                        try await RecordingDiscard.afterWriterCloses(in: run.directory, timeout: timeout, register: camera.whenWriterCloses)
                     } else {
                         try RecordingDiscard.remove(run.directory)
                     }
@@ -741,7 +876,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             if keptCamera {
                 // Import can suspend for a recovery dialog or be interrupted by
                 // a quit. Remember its sources before handing off the export.
-                CameraSourceRecovery.shared.retain(run.directory, writersClosed: true, keepInPlace: true)
+                sourceRecovery.retain(run.directory, writersClosed: true, keepInPlace: true)
             }
             run.phase = .importing
             let progress = saveProgress(run, title: "Saving to history", through: 1, action: nil)
@@ -778,7 +913,8 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             return
         }
         if let camera = run.camera, camera.awaitsWriter {
-            onError(sourceRecoveryError(run, reason: "The camera did not confirm that it finished writing."))
+            onError(sourceRecoveryError(run, reason: error?.localizedDescription ??
+                "The camera did not confirm that it finished writing."))
             return
         }
         if recover && Self.hasRecoverableFile(in: run.directory) {
@@ -792,12 +928,9 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     }
 
     private func sourceRecoveryError(_ run: Run, reason: String, keepInPlace: Bool = false) -> RecordingRecoveryError {
-        guard run.options.camera else {
-            return RecordingRecoveryError(folder: run.directory, reason: reason, cause: run.permissionError)
-        }
         let closed = !run.writer.awaitingWriter && run.camera?.awaitsWriter != true
-        let folder = CameraSourceRecovery.shared.retain(run.directory, writersClosed: closed, keepInPlace: keepInPlace)
-        LocalDiagnostics.shared.record(.cameraSourcesRetained)
+        let folder = sourceRecovery.retain(run.directory, writersClosed: closed, keepInPlace: keepInPlace)
+        if run.options.camera { LocalDiagnostics.shared.record(.cameraSourcesRetained) }
         return RecordingRecoveryError(folder: folder, reason: reason, cause: run.permissionError)
     }
 
@@ -829,4 +962,52 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             return true
         }
     }
+
+    #if FRAMEBAR_TESTING
+    func beginSimulatedRun(options: RecordingChoices, movieSample: URL?, cameraSample: URL? = nil,
+                           writerState: RecordingWriterState, authorized: Bool = true,
+                           startWaitForFile: Bool = false) throws -> (directory: URL, camera: RecordingCamera?) {
+        let fm = FileManager.default
+        let run = Run(options)
+        try fm.createDirectory(at: run.directory, withIntermediateDirectories: false,
+                               attributes: [.posixPermissions: 0o700])
+        if let movieSample { try fm.copyItem(at: movieSample, to: run.movie) }
+        var simulatedCamera: RecordingCamera?
+        if options.camera {
+            let cameraURL = run.directory.appendingPathComponent("Camera.mov")
+            if let cameraSample { try fm.copyItem(at: cameraSample, to: cameraURL) }
+            let camera = RecordingCamera(url: cameraURL, targetEdge: 320)
+            camera.fileOutput(AVCaptureMovieFileOutput(), didStartRecordingTo: cameraURL, from: [])
+            run.camera = camera
+            simulatedCamera = camera
+        }
+        run.phase = .stopping
+        run.didRecord = true
+        run.stopRequested = true
+        run.writer = writerState
+        run.startup.resolved(success: authorized)
+        active = run
+        if startWaitForFile { waitForFile(run) }
+        return (run.directory, simulatedCamera)
+    }
+
+    func simulateStopCamera() {
+        guard let run = active else { return }
+        stopCamera(run)
+    }
+
+    func simulateScreenWriterClosed(success: Bool, error: Error? = nil) {
+        guard let run = active else { return }
+        if let error { rememberFailure(error, in: run) }
+        if run.writer.awaitingWriter {
+            _ = run.writer.acknowledge(success: success)
+        }
+        finishClosedWriter(run)
+    }
+
+    func simulateInterruptedEnd(error: Error) {
+        guard let run = active else { return }
+        end(run, error: error, recover: true)
+    }
+    #endif
 }

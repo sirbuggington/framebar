@@ -15,6 +15,8 @@ enum VideoEditorSelfTest {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
         try verifyLongClickRecording(in: folder)
+        try await FollowClickMotionSelfTest.run(in: folder)
+        try await VideoEffectsGapSelfTest.run(in: folder)
         let input = folder.appendingPathComponent("Bands.mp4")
         let output = folder.appendingPathComponent("Edit.mp4")
         try await writeBands(to: input)
@@ -22,23 +24,23 @@ enum VideoEditorSelfTest {
         let cursor = #"{"version":1,"clicks":[{"time":1,"x":0.1,"y":0.5},{"time":1.05,"x":0.2,"y":0.4},{"time":1.75,"x":0.9,"y":0.5},{"time":2,"x":1.2,"y":0.5}]}"#
         try Data(cursor.utf8).write(to: input.deletingPathExtension().appendingPathExtension("framecursor.json"))
         let legacy = try await VideoEditorSource.load(input)
-        guard legacy.clicks.count == 2 else { throw Failure("Duplicate or out-of-bounds clicks were retained.") }
+        guard legacy.clicks.count == 3 else { throw Failure("Reading an existing click file lost a distinct target or included an out-of-bounds click.") }
         try recordTestClicks(nextTo: input)
         let library = CaptureLibrary(storageDirectory: folder.appendingPathComponent("Library", isDirectory: true))
         let stored = try await library.store(movieAt: input)
         guard library.latest == stored else { throw Failure("The test recording did not reach History.") }
         let source = try await VideoEditorSource.load(stored)
-        guard source.clicks.count == 2 else { throw Failure("The editor lost recorded clicks during library import.") }
+        guard source.clicks.count == 3 else { throw Failure("The editor lost recorded clicks during library import.") }
         try await verifyControls(file: stored, hasClicks: true, hasAudio: false)
         guard source.asset.referenceRestrictions == .forbidAll else { throw Failure("External media references were enabled.") }
         var hiddenEffects = VideoEditSettings()
         hiddenEffects.background = .coast
         hiddenEffects.shadow = 1
-        guard source.composition(for: hiddenEffects).customVideoCompositorClass == nil else {
+        guard try await source.composition(for: hiddenEffects).customVideoCompositorClass == nil else {
             throw Failure("Hidden background styling activated the effects renderer.")
         }
         hiddenEffects.padding = 0.1
-        guard source.composition(for: hiddenEffects).customVideoCompositorClass != nil else {
+        guard try await source.composition(for: hiddenEffects).customVideoCompositorClass != nil else {
             throw Failure("The shadow and gradient did not return when the margins returned.")
         }
         var edit = VideoEditSettings()
@@ -51,18 +53,18 @@ enum VideoEditorSelfTest {
         let stills = AVAssetImageGenerator(asset: source.asset)
         stills.requestedTimeToleranceBefore = .zero
         stills.requestedTimeToleranceAfter = .zero
-        stills.videoComposition = source.composition(for: edit)
+        stills.videoComposition = try await source.composition(for: edit)
         guard try await center(at: 0.5, from: stills) == .red else { throw Failure("Manual zoom missed its target.") }
         edit.focusMode = .timed
         edit.zoomIn = 0.5
         edit.zoomOut = 2
-        stills.videoComposition = source.composition(for: edit)
+        stills.videoComposition = try await source.composition(for: edit)
         guard try await center(at: 0, from: stills) == .green,
               try await center(at: 1, from: stills) == .red,
               try await center(at: 2.5, from: stills) == .green else { throw Failure("Timed zoom did not return to the full picture.") }
         edit.focusMode = .smart
         let range = CMTimeRange(start: CMTime(value: 3, timescale: 12), duration: CMTime(value: 30, timescale: 12))
-        let session = try source.exportSession(edit: edit, range: range)
+        let session = try await source.exportSession(edit: edit, range: range)
         try await session.export(to: output, as: .mp4)
         let exported = AVURLAsset(url: output)
         let duration = try await exported.load(.duration)
@@ -353,7 +355,7 @@ enum VideoEditorSelfTest {
         edit.padding = 0.1
         edit.shadow = 0.6
         let frames = AVAssetImageGenerator(asset: portrait.asset)
-        frames.videoComposition = portrait.composition(for: edit)
+        frames.videoComposition = try await portrait.composition(for: edit)
         let image = try await frames.image(at: .zero).image
         let top = try pixel(image, x: 0.5, y: 0.20)
         let bottom = try pixel(image, x: 0.5, y: 0.80)
@@ -380,12 +382,12 @@ enum VideoEditorSelfTest {
         generator.requestedTimeToleranceAfter = .zero
         generator.requestedTimeToleranceBefore = .zero
         let moving = CMTime(value: 8, timescale: 12)
-        generator.videoComposition = source.composition(for: edit)
+        generator.videoComposition = try await source.composition(for: edit)
         let sharp = try await generator.image(at: moving).image
         let plainEdge = try pixel(sharp, x: 0.5, y: 0.715).map(Int.init).reduce(0, +)
         edit.shadow = 1
         edit.motionBlur = 1
-        generator.videoComposition = source.composition(for: edit)
+        generator.videoComposition = try await source.composition(for: edit)
         let blurred = try await generator.image(at: moving).image
         let shade = try pixel(blurred, x: 0.5, y: 0.715).map(Int.init).reduce(0, +)
         guard plainEdge > shade + 10 else { throw Failure("Shadow did not darken the canvas below the video.") }
@@ -448,6 +450,7 @@ enum VideoEditorSelfTest {
     }
 
     static func writeBands(to url: URL, width w: Int = 192, height h: Int = 96, frameCount: Int = 36,
+                           frameStep: CMTime = CMTime(value: 1, timescale: 12),
                            drawMotion: ((CVPixelBuffer, Int) throws -> Void)? = nil) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: url.pathExtension == "mp4" ? .mp4 : .mov)
         var settings: [String: Any] = [
@@ -497,12 +500,12 @@ enum VideoEditorSelfTest {
                 try drawMotion(next, index)
                 frame = next
             }
-            guard adaptor.append(frame, withPresentationTime: CMTime(value: Int64(index), timescale: 12)) else {
+            guard adaptor.append(frame, withPresentationTime: CMTimeMultiply(frameStep, multiplier: Int32(index))) else {
                 throw writer.error ?? Failure("Encoder rejected test frame.")
             }
         }
         video.markAsFinished()
-        writer.endSession(atSourceTime: CMTime(value: Int64(frameCount), timescale: 12))
+        writer.endSession(atSourceTime: CMTimeMultiply(frameStep, multiplier: Int32(frameCount)))
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? Failure("Synthetic movie did not finish.") }
     }

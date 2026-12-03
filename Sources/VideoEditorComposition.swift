@@ -101,6 +101,7 @@ struct VideoEditorSource {
     let naturalSize: CGSize
     let orientation: CGAffineTransform
     let frameDuration: CMTime
+    var videoCoverage: VideoTrackCoverage
     let clicks: [RecordingClick]
 
     static func load(_ url: URL) async throws -> VideoEditorSource {
@@ -129,20 +130,21 @@ struct VideoEditorSource {
             let fps = rate.isFinite && rate > 0 ? min(60, max(8, Double(rate))) : 30
             frameDuration = CMTime(seconds: 1 / fps, preferredTimescale: 60000)
         }
+        let coverage = (try? await VideoTrackCoverage.load(for: track)) ?? VideoTrackCoverage(mediaRanges: [])
         return Self(asset: asset, track: track, audioTracks: audio, duration: duration,
                     naturalSize: size, orientation: normalized, frameDuration: frameDuration,
-                    clicks: VideoCursorSidecar.read(url, duration: duration.seconds))
+                    videoCoverage: coverage, clicks: VideoCursorSidecar.read(url, duration: duration.seconds))
     }
 
     var displaySize: CGSize {
         CGRect(origin: .zero, size: naturalSize).applying(orientation).standardized.size
     }
 
-    func composition(for edit: VideoEditSettings, maximumEdge: CGFloat = 3840) -> AVVideoComposition {
+    func composition(for edit: VideoEditSettings, maximumEdge: CGFloat = 3840) async throws -> AVVideoComposition {
+        try Task.checkCancellation()
         let displayed = displaySize
         let layout = edit.layout(for: displayed, maximumEdge: maximumEdge)
         let canvas = layout.canvas, scale = layout.scale, origin = layout.picture.origin
-        let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
         // The crop is expressed in the encoded track's coordinates. The focus is measured
         // on the upright picture, including for rotated and mirrored recordings.
         func geometry(_ zoom: CGFloat, _ focus: CGPoint) -> (CGAffineTransform, CGRect) {
@@ -156,11 +158,11 @@ struct VideoEditorSource {
                                                 y: origin.y - crop.minY * scale * zoom))
             return (transform, crop.applying(orientation.inverted()).standardized)
         }
-        let fullRange = CMTimeRange(start: .zero, duration: duration)
         var keys: [(time: CMTime, zoom: CGFloat, focus: CGPoint)] = []
         func key(_ second: Double, _ zoom: CGFloat, _ focus: CGPoint) {
             let t = CMTimeMinimum(duration, CMTime(seconds: max(0, second), preferredTimescale: 60000))
-            if keys.last?.time == t { keys[keys.count - 1] = (t, zoom, focus) }
+            // Two floating-point endpoints at a shared boundary can quantize a tick apart.
+            if let last = keys.last, t <= last.time { keys[keys.count - 1] = (last.time, zoom, focus) }
             else { keys.append((t, zoom, focus)) }
         }
         func transition(_ start: Double, _ end: Double, from a: CGFloat, to b: CGFloat,
@@ -183,58 +185,69 @@ struct VideoEditorSource {
                 transition(end - ramp, end, from: edit.zoom, to: 1, from: edit.focus, to: edit.focus)
             }
         } else if edit.focusMode == .smart {
-            for (index, click) in clicks.enumerated() {
-                let previous = index > 0 ? clicks[index - 1] : nil
-                let next = index + 1 < clicks.count ? clicks[index + 1] : nil
-                let nearby = previous.map { click.time - $0.time < 1.65 } ?? false
-                let enter = max(0, click.time - 0.22)
-                transition(enter, click.time, from: nearby ? edit.zoom : 1, to: edit.zoom,
-                           from: nearby ? (previous?.point ?? click.point) : click.point, to: click.point)
-                if next.map({ $0.time - click.time >= 1.65 }) ?? true {
-                    let holdEnd = min(duration.seconds, click.time + 0.94)
-                    let leave = min(duration.seconds, holdEnd + 0.28)
-                    if leave > holdEnd {
-                        transition(holdEnd, leave, from: edit.zoom, to: 1, from: click.point, to: click.point)
-                    }
-                }
-            }
+            try FollowClickMotion.appendKeys(clicks: clicks, zoom: edit.zoom, duration: duration.seconds, emit: key)
         }
         // Adjacent ramps are explicitly bounded. No open-ended transform intersects the next ramp.
         if let last = keys.last, last.time < duration { keys.append((duration, last.zoom, last.focus)) }
-        for (a, b) in zip(keys, keys.dropFirst()) where b.time > a.time {
-            let (from, fromCrop) = geometry(a.zoom, a.focus)
-            let (to, toCrop) = geometry(b.zoom, b.focus)
-            let range = CMTimeRange(start: a.time, end: b.time)
-            layer.setTransformRamp(fromStart: from, toEnd: to, timeRange: range)
-            layer.setCropRectangleRamp(fromStartCropRectangle: fromCrop, toEndCropRectangle: toCrop, timeRange: range)
-        }
-        let instruction = AVMutableVideoCompositionInstruction()
-        instruction.timeRange = fullRange
-        instruction.layerInstructions = [layer]
-        instruction.backgroundColor = edit.fillColor
         let result = AVMutableVideoComposition()
         result.renderSize = canvas
         result.frameDuration = frameDuration
-        let shutter = (edit.focusMode == .timed || edit.focusMode == .smart) ? edit.motionBlur : 0
+        let exposure = (edit.focusMode == .timed || edit.focusMode == .smart) ? edit.motionBlur * frameDuration.seconds : 0
         let shadow = layout.hasMargin ? edit.shadow : 0
         let gradient = layout.hasMargin ? edit.background.gradientEnd : nil
-        if shadow > 0 || gradient != nil || shutter > 0 {
+        let usesEffects = shadow > 0 || gradient != nil || exposure > 0
+        if usesEffects {
             result.customVideoCompositorClass = VideoEffectsCompositor.self
             result.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
             result.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
             result.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
-            result.instructions = [VideoEffectsInstruction(layer: layer, range: fullRange, source: naturalSize,
-                canvas: canvas, picture: layout.picture, color: edit.fillColor, gradientEnd: gradient,
-                shadow: shadow, exposure: shutter * frameDuration.seconds)]
-        } else {
-            result.instructions = [instruction]
         }
+
+        // AVFoundation slows down sharply as ramps accumulate on a single layer.
+        // Each instruction owns a short stretch of the same continuous path.
+        var instructions: [AVVideoCompositionInstructionProtocol] = []
+        let last = keys.count - 1
+        for first in stride(from: 0, to: last, by: 64) {
+            try Task.checkCancellation()
+            let end = min(first + 64, last)
+            let range = CMTimeRange(start: keys[first].time, end: keys[end].time)
+            let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
+            var lower = first, upper = end
+            if exposure > 0 {
+                // The shutter samples both sides of an instruction boundary.
+                while lower > 0 && keys[lower].time.seconds > range.start.seconds - exposure / 2 { lower -= 1 }
+                while upper < last && keys[upper].time.seconds <= range.end.seconds + exposure / 2 { upper += 1 }
+            }
+            var (from, fromCrop) = geometry(keys[lower].zoom, keys[lower].focus)
+            for i in (lower + 1)...upper {
+                let key = keys[i]
+                let (to, toCrop) = geometry(key.zoom, key.focus)
+                let interval = CMTimeRange(start: keys[i - 1].time, end: key.time)
+                layer.setTransformRamp(fromStart: from, toEnd: to, timeRange: interval)
+                layer.setCropRectangleRamp(fromStartCropRectangle: fromCrop, toEndCropRectangle: toCrop, timeRange: interval)
+                (from, fromCrop) = (to, toCrop)
+            }
+            if usesEffects {
+                // A frame just before the boundary can round onto the last ramp's exclusive end.
+                layer.setTransform(from, at: keys[upper].time)
+                instructions.append(VideoEffectsInstruction(layer: layer, range: range, duration: duration.seconds, coverage: videoCoverage, source: naturalSize,
+                    canvas: canvas, picture: layout.picture, color: edit.fillColor, gradientEnd: gradient,
+                    shadow: shadow, exposure: exposure))
+            } else {
+                let instruction = AVMutableVideoCompositionInstruction()
+                instruction.timeRange = range
+                instruction.layerInstructions = [layer]
+                instruction.backgroundColor = edit.fillColor
+                instructions.append(instruction)
+            }
+        }
+        result.instructions = instructions
         return result
     }
 
     func exportSession(edit: VideoEditSettings, range: CMTimeRange, maximumEdge: CGFloat = 3840,
-                       quality: RecordingQuality = .automatic) throws -> AVAssetExportSession {
-        let video = composition(for: edit, maximumEdge: maximumEdge)
+                       quality: RecordingQuality = .automatic) async throws -> AVAssetExportSession {
+        let video = try await composition(for: edit, maximumEdge: maximumEdge)
         guard let session = quality.exportSession(asset: asset, size: video.renderSize, fps: 1 / frameDuration.seconds,
                                                    duration: range.duration.seconds, audioTracks: audioTracks.count)
         else { throw VideoEditError.exportUnavailable }

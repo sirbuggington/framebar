@@ -72,7 +72,7 @@ enum RecordingQualitySelfTest {
         var editedBytes: [Int] = []
         for choice in [RecordingQuality.automatic, .balanced, .compact] {
             let output = folder.appendingPathComponent("Edited-\(choice.rawValue).mp4")
-            let session = try source.exportSession(edit: .init(), range: range, quality: choice)
+            let session = try await source.exportSession(edit: .init(), range: range, quality: choice)
             try await session.export(to: output, as: .mp4)
             let edited = try await VideoEditorSource.load(output)
             guard edited.displaySize == size, abs(edited.duration.seconds - 4) < 0.02 else {
@@ -83,7 +83,7 @@ enum RecordingQualitySelfTest {
         guard editedBytes[2] < editedBytes[1], editedBytes[1] < editedBytes[0] else {
             throw RecordingFailure("The editor quality choices did not reduce the scrolling clip's file size: \(editedBytes).")
         }
-        let compatibility = try source.exportSession(edit: .init(), range: range, quality: .compatible)
+        let compatibility = try await source.exportSession(edit: .init(), range: range, quality: .compatible)
         guard compatibility.presetName == AVAssetExportPresetHighestQuality else {
             throw RecordingFailure("The editor did not select an H.264 MP4 for older players.")
         }

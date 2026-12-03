@@ -384,8 +384,8 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
         clickHint.isHidden = hasClicks
         LocalDiagnostics.shared.record(hasClicks ? .editorHasClicks : .editorNoClicks)
         let item = AVPlayerItem(asset: source.asset)
-        item.videoComposition = source.composition(for: edit)
         player.replaceCurrentItem(with: item)
+        refreshComposition()
         player.actionAtItemEnd = .pause
         play.isEnabled = true
         updateAudioControl()
@@ -482,7 +482,9 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
         refreshTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 35_000_000) } catch { return }
             guard let self, let source = self.source, let item = self.player.currentItem else { return }
-            item.videoComposition = source.composition(for: self.edit)
+            guard let video = try? await source.composition(for: self.edit),
+                  !Task.isCancelled, !self.closed, self.player.currentItem === item else { return }
+            item.videoComposition = video
             if self.player.rate == 0 { self.requestSeek(self.playhead) }
         }
     }
@@ -642,8 +644,6 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
             var renderSettings = edit
             if gif { renderSettings.muted = true }
             let quality = RecordingQuality(rawValue: outputQuality.indexOfSelectedItem) ?? .automatic
-            let session = try source.exportSession(edit: renderSettings, range: range, maximumEdge: gif ? 960 : 3840,
-                                                   quality: gif ? .compatible : quality)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
             exportFolder = folder
@@ -658,6 +658,9 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
                     self?.setExporting(false)
                 }
                 do {
+                    let session = try await source.exportSession(edit: renderSettings, range: range,
+                        maximumEdge: gif ? 960 : 3840, quality: gif ? .compatible : quality)
+                    try Task.checkCancellation()
                     let render = saveProgress.part(0...(gif ? 0.55 : 0.94), gif ? "Rendering GIF frames" : "Exporting MP4")
                     try await render.export(session, to: renderedMovie)
                     if gif {

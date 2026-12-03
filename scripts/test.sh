@@ -14,7 +14,7 @@ for source in Sources/*.swift; do
 done
 cp Tests/*.swift "$stage/Tests/"
 export CLANG_MODULE_CACHE_PATH="$PWD/build/cache"
-xcrun swiftc -whole-module-optimization -swift-version 5 -target "$(uname -m)-apple-macos15" -module-cache-path "$PWD/build/cache" -o "$stage/FramebarTests" "${sources[@]}" "$stage"/Tests/*.swift
+xcrun swiftc -D FRAMEBAR_TESTING -whole-module-optimization -swift-version 5 -target "$(uname -m)-apple-macos15" -module-cache-path "$PWD/build/cache" -o "$stage/FramebarTests" "${sources[@]}" "$stage"/Tests/*.swift
 (cd "$stage" && shasum -a 256 Sources/*.swift Tests/*.swift) > "$stage/FramebarTests.inputs"
 mv "$stage/FramebarTests" build/FramebarTests
 mv "$stage/FramebarTests.inputs" build/FramebarTests.inputs

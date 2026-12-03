@@ -2,6 +2,12 @@
 
 Tested locally on Apple silicon with macOS 26.6.2. Generated images, movies and audio were used for the media tests. The feature-by-feature inventory distinguishes checks that exercise a workflow from features identified in source. [Feature comparison](FEATURE-COMPARISON.md)
 
+## Recording and editing in 1.2
+
+The editor test opens a generated 16-minute movie and reads click positions from its saved recording file. It checks nearby clicks, two pauses that differ by 20 ms, 20 quick pairs on opposite sides, and a three-click burst. It also decodes zoomed and wide frames near the end with motion blur enabled. A separate background check records a generated window and takes a screenshot while the recording continues.
+
+Generated movies with a soundtrack before, between, and after video segments exercise motion-blur previews and exports. Camera tests simulate a successful save after a timeout and exercise Keep Waiting, recovery, and cancellation. Recovery tests reopen the list and check that interrupted screen-only recordings keep their original bytes.
+
 ## Bugs and security issues fixed during review
 
 | Area | Change |
