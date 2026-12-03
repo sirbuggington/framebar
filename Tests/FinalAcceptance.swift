@@ -10,6 +10,7 @@ enum FinalAcceptance {
     static func run() throws {
         try recordingPrivacyControls()
         try previewMenuActions()
+        try cornerLinkFeedback()
         try OverlaySelfTest.run()
         try privateClipboard()
     }
@@ -203,6 +204,34 @@ enum FinalAcceptance {
                 throw Failure(reason: "The screenshot preview did not offer Copy Text.")
             }
         }
+    }
+
+    private static func cornerLinkFeedback() throws {
+        let suite = "FramebarCorner-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let overlay = OverlayController(defaults: defaults) { _, _ in }
+        // Keep the real panels offscreen throughout the check.
+        overlay.hide()
+        let folder = FileManager.default.temporaryDirectory
+        let a = folder.appendingPathComponent("corner-a.png"), b = folder.appendingPathComponent("corner-b.png")
+        guard let first = overlay.showShareCard(for: a) else { throw Failure(reason: "Missing corner preview.") }
+        overlay.updateLink(.uploading(40), for: first)
+        overlay.present(b)
+        guard overlay.showShareCard(for: a) === first, overlay.showShareCard(for: b) === first,
+              first.linkState == .uploading(40) else { throw Failure(reason: "A busy share lost its preview.") }
+        var receipt = try FilebinReceipt(localName: "example", fileExtension: "png")
+        receipt.state = .shared
+        receipt.expiry = .distantFuture
+        overlay.updateLink(.ready(receipt, copied: true), for: first)
+        guard case .ready(receipt, true) = first.linkState else { throw Failure(reason: "Link missed its own preview.") }
+        first.action("dismiss")
+        guard let second = overlay.showShareCard(for: b), second !== first, second.linkState == .idle else {
+            throw Failure(reason: "The next capture inherited the previous public link.")
+        }
+        overlay.updateLink(.failed("Late event"), for: first)
+        guard second.linkState == .idle else { throw Failure(reason: "A late upload event changed another capture.") }
+        second.action("dismiss")
     }
 
     private static func privateClipboard() throws {

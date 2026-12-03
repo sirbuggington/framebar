@@ -1,7 +1,26 @@
 import AppKit
-import AVFoundation
-import ImageIO
 import SwiftUI
+
+enum CornerLinkState: Equatable {
+    case idle, preparing, uploading(Int?), verifying, cancelling, ready(FilebinReceipt, copied: Bool), failed(String)
+    var inProgress: Bool {
+        switch self {
+        case .preparing, .uploading, .verifying, .cancelling: return true
+        default: return false
+        }
+    }
+    var label: String {
+        switch self {
+        case .idle: return ""
+        case .preparing: return "Preparing public link…"
+        case let .uploading(percent): return percent.map { "Uploading · " + String($0) + "%" } ?? "Uploading to Filebin…"
+        case .verifying: return "Verifying public link…"
+        case .cancelling: return "Canceling upload…"
+        case let .ready(_, copied): return copied ? "Public link copied" : "Public link ready"
+        case let .failed(reason): return reason
+        }
+    }
+}
 
 @MainActor
 final class LinkSharingController: ObservableObject {
@@ -9,12 +28,32 @@ final class LinkSharingController: ObservableObject {
     @Published fileprivate var status = ""
     @Published fileprivate var working = false
     @Published fileprivate var canCancel = false
-    @Published fileprivate var awaitingApproval = false
     @Published fileprivate var busyNotice: String?
     @Published fileprivate var uploadingID: String?
     private var transfer: Task<Void, Never>?
-    private let history = FilebinHistory()
-    private let service = FilebinService()
+    private let history: FilebinHistory
+    private let service: FilebinService
+    private let writeLink: (URL) -> Bool
+    private var notify: (CornerLinkState) -> Void = { _ in }
+    private(set) var currentURL: URL?
+    private(set) var cornerState = CornerLinkState.idle
+
+    init(history: FilebinHistory = FilebinHistory(), service: FilebinService = FilebinService(),
+         writeLink: @escaping (URL) -> Bool = { link in
+             let pasteboard = NSPasteboard.general
+             pasteboard.clearContents()
+             return pasteboard.setString(link.absoluteString, forType: .string)
+         }) {
+        self.history = history
+        self.service = service
+        self.writeLink = writeLink
+    }
+
+    private func update(_ state: CornerLinkState) {
+        cornerState = state
+        status = state.label
+        notify(state)
+    }
     private var window: NSWindow?
     private var quitting = false
 
@@ -59,43 +98,59 @@ final class LinkSharingController: ObservableObject {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    func share(_ url: URL) {
-        showLinks()
+    func share(_ url: URL, expected: SharingFileVersion? = nil, notify: @escaping (CornerLinkState) -> Void) {
         let name = url.lastPathComponent.components(separatedBy: .controlCharacters).joined()
         guard !working else {
-            busyNotice = "“" + name + "” wasn’t queued because sharing was busy. Choose Share again after the current operation finishes."
+            let message = "Another sharing operation is in progress. Try again when it finishes."
+            busyNotice = message
+            notify(.failed(message))
             return
         }
+        self.notify = notify
         busyNotice = nil
         working = true
         canCancel = true
-        status = "Preparing a preview…"
+        currentURL = url
+        update(.preparing)
         transfer = Task {
             defer { finishOperation() }
             do {
-                let snapshot = try await Self.prepare(url)
+                let snapshot = try await Self.prepare(url, expected: expected)
                 defer { snapshot.discard() }
-                let preview = await Self.thumbnail(snapshot.file)
                 try Task.checkCancellation()
-                canCancel = false
-                awaitingApproval = true
-                status = "Waiting for your approval to upload."
-                let approved = confirm(name: name, snapshot: snapshot, thumbnail: preview)
-                awaitingApproval = false
-                guard approved else {
-                    status = "Upload canceled."
-                    return
+                let key = SharingSnapshot.key(for: url)
+                if let previous = try history.read().first(where: {
+                    $0.state == .shared && ($0.expiry ?? .distantPast) > Date() &&
+                    $0.sourceKey == key && $0.contentHash == snapshot.sha256
+                }) {
+                    update(.verifying)
+                    if try await service.confirms(previous, bytes: snapshot.bytes, sha256: snapshot.sha256),
+                       (previous.expiry ?? .distantPast) > Date() {
+                        try Task.checkCancellation()
+                        update(.ready(previous, copied: copy(previous)))
+                        return
+                    }
+                    // A deleted or expired capability must no longer be offered for copying.
+                    try changeHistory { $0.removeAll { $0.id == previous.id } }
                 }
-                canCancel = true
                 try Task.checkCancellation()
-                let receipt = try FilebinReceipt(localName: name, fileExtension: snapshot.file.pathExtension)
+                var receipt = try FilebinReceipt(localName: name, fileExtension: snapshot.file.pathExtension)
+                receipt.sourceKey = key
+                receipt.contentHash = snapshot.sha256
                 // Persist recovery details before any bytes can leave the Mac.
                 try changeHistory { $0.insert(receipt, at: 0) }
                 uploadingID = receipt.id
-                status = "Uploading to Filebin…"
+                update(.uploading(nil))
+                let id = receipt.id
                 do {
                     let expiry = try await service.publish(file: snapshot.file, bytes: snapshot.bytes,
-                                                           sha256: snapshot.sha256, receipt: receipt)
+                                                           sha256: snapshot.sha256, receipt: receipt) { [weak self] percent in
+                        Task { @MainActor in
+                            guard let self, self.uploadingID == id, case let .uploading(last) = self.cornerState,
+                                  percent > (last ?? -1) else { return }
+                            self.update(percent == 100 ? .verifying : .uploading(percent))
+                        }
+                    }
                     try Task.checkCancellation()
                     var shared = receipt
                     shared.expiry = expiry
@@ -106,96 +161,61 @@ final class LinkSharingController: ObservableObject {
                         }
                         records[index] = shared
                     }
-                    copy(shared)
+                    update(.ready(shared, copied: copy(shared)))
                 } catch {
                     guard !quitting else { return }
                     let reason = Task.isCancelled ? "Upload canceled." : Self.message(for: error)
                     canCancel = false
+                    update(.cancelling)
                     status = reason + " Checking for a partial upload…"
                     // Cleanup gets its own task because the upload task may have been canceled.
                     await Task { await cleanUp(receipt, reason: reason, afterFailedUpload: true) }.value
+                    update(.failed(status))
                 }
             } catch {
-                if Task.isCancelled { status = "Upload canceled." }
-                else if let known = error as? LinkSharingError { status = known.localizedDescription }
-                else { status = "The saved capture could not be opened." }
+                let message = (error as? LinkSharingError)?.localizedDescription ??
+                    ((error as? URLError) != nil ? LinkSharingError.offline.localizedDescription : "The saved capture could not be opened.")
+                update(.failed(Task.isCancelled ? "Upload canceled." : message))
             }
         }
     }
 
-    nonisolated private static func prepare(_ url: URL) async throws -> SharingSnapshot {
-        try SharingSnapshot.prepare(url)
+    nonisolated private static func prepare(_ url: URL, expected: SharingFileVersion?) async throws -> SharingSnapshot {
+        try SharingSnapshot.prepare(url, expected: expected)
     }
 
-    private static func thumbnail(_ file: URL) async -> NSImage? {
-        if ["mp4", "m4v", "mov"].contains(file.pathExtension) {
-            guard let asset = try? LocalMovieAsset.open(file) else { return nil }
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 640, height: 360)
-            guard let image = try? await generator.image(at: .zero).image else { return nil }
-            return NSImage(cgImage: image, size: .zero)
-        }
-        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 640
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        return NSImage(cgImage: image, size: .zero)
-    }
-
-    private func confirm(name: String, snapshot: SharingSnapshot, thumbnail: NSImage?) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = "Share this capture publicly?"
-        let size = ByteCountFormatter.string(fromByteCount: snapshot.bytes, countStyle: .file)
-        alert.informativeText = "“" + name + "” (" + size + ") will upload to Filebin.net for free, without an account or billing. Filebin and anyone with the link can view the file. Anyone with the link can also delete it. Links usually expire within a week."
-        let accessory = NSStackView()
-        accessory.orientation = .vertical
-        accessory.alignment = .leading
-        accessory.spacing = 8
-        if let thumbnail {
-            let image = NSImageView(image: thumbnail)
-            image.imageScaling = .scaleProportionallyUpOrDown
-            image.setAccessibilityLabel("Selected capture preview")
-            image.widthAnchor.constraint(equalToConstant: 320).isActive = true
-            image.heightAnchor.constraint(equalToConstant: 150).isActive = true
-            accessory.addArrangedSubview(image)
-        }
-        let links = NSTextField(wrappingLabelWithString: "")
-        links.isSelectable = true
-        links.allowsEditingTextAttributes = true
-        let text = NSMutableAttributedString(string: "Filebin terms   ·   Privacy", attributes: [.font: NSFont.systemFont(ofSize: 12)])
-        text.addAttribute(.link, value: "https://filebin.net/terms", range: (text.string as NSString).range(of: "Filebin terms"))
-        text.addAttribute(.link, value: "https://filebin.net/privacy", range: (text.string as NSString).range(of: "Privacy"))
-        links.attributedStringValue = text
-        accessory.addArrangedSubview(links)
-        accessory.frame.size = NSSize(width: 320, height: thumbnail == nil ? 20 : 178)
-        alert.accessoryView = accessory
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Upload & Copy Link")
-        NSApp.activate(ignoringOtherApps: true)
-        return alert.runModal() == .alertSecondButtonReturn
+    func cancel(for url: URL) {
+        guard currentURL == url, cornerState.inProgress else { return }
+        cancel()
     }
 
     fileprivate func cancel() {
         guard canCancel else { return }
         canCancel = false
-        status = "Canceling…"
+        update(.cancelling)
         transfer?.cancel()
     }
 
-    fileprivate func copy(_ row: FilebinReceipt) {
+    func copyCurrent(for url: URL) {
+        guard currentURL == url, case let .ready(row, _) = cornerState else { return }
+        do {
+            guard try history.read().contains(row), !row.isExpired(at: Date()) else {
+                update(.failed("This public link is no longer available."))
+                return
+            }
+            update(.ready(row, copied: copy(row)))
+        } catch { update(.failed(LinkSharingError.receipt.localizedDescription)) }
+    }
+
+    @discardableResult fileprivate func copy(_ row: FilebinReceipt) -> Bool {
         guard row.state == .shared, let expiry = row.expiry, expiry > Date(),
               let link = try? row.endpoint() else {
             status = "This link is unavailable."
-            return
+            return false
         }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        status = pasteboard.setString(link.absoluteString, forType: .string)
-            ? "Link copied." : "The link is ready. Choose Copy Link to try again."
+        let copied = writeLink(link)
+        status = copied ? "Link copied." : "The link is ready. Choose Copy Link to try again."
+        return copied
     }
 
     fileprivate func revoke(_ row: FilebinReceipt) {
@@ -233,6 +253,7 @@ final class LinkSharingController: ObservableObject {
                 return
             }
             try changeHistory { $0.removeAll { $0.id == row.id } }
+            if case let .ready(current, _) = cornerState, current.id == row.id { update(.idle) }
             status = prefix + (result == .deleted ? "File removed from Filebin." : "The file is already gone.")
         } catch {
             status = prefix + "Removal could not be confirmed. Use the removal button to retry."
@@ -246,7 +267,6 @@ final class LinkSharingController: ObservableObject {
     private func finishOperation() {
         working = false
         canCancel = false
-        awaitingApproval = false
         uploadingID = nil
         transfer = nil
     }
@@ -274,7 +294,7 @@ private struct SharedLinksView: View {
             if !controller.status.isEmpty {
                 Divider()
                 HStack(spacing: 10) {
-                    if controller.working && !controller.awaitingApproval { ProgressView().controlSize(.small) }
+                    if controller.working { ProgressView().controlSize(.small) }
                     Text(controller.status).frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityAddTraits(.updatesFrequently)
                     if controller.canCancel { Button("Cancel") { controller.cancel() } }

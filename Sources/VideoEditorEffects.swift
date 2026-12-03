@@ -122,7 +122,6 @@ final class VideoEffectsCompositor: NSObject, AVVideoCompositing, @unchecked Sen
         kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
     ]
     private let context = CIContext(options: [.cacheIntermediates: false])
-    private let colorSpace = CGColorSpace(name: CGColorSpace.itur_709)!
 
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
 
@@ -153,7 +152,7 @@ final class VideoEffectsCompositor: NSObject, AVVideoCompositing, @unchecked Sen
             }
             let w = CGFloat(CVPixelBufferGetWidth(output)), h = CGFloat(CVPixelBufferGetHeight(output))
             let scaled = result.transformed(by: CGAffineTransform(scaleX: w / instruction.canvas.width, y: h / instruction.canvas.height))
-            context.render(scaled, to: output, bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: colorSpace)
+            context.render(scaled, to: output, bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: RecordingSDR.colorSpace)
             CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
             CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
             CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)

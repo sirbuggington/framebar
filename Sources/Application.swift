@@ -192,7 +192,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         app.addItem(withTitle: "Quit Framebar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let file = submenu("File")
         menuItem(file, "Open Image, Video or Project…", "openFile", key: "o")
-        file.addItem(withTitle: "Save Editable Project", action: NSSelectorFromString("saveDocument:"), keyEquivalent: "s")
+        file.addItem(withTitle: "Save", action: NSSelectorFromString("saveDocument:"), keyEquivalent: "s")
         menuItem(file, "Capture History", "history")
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = submenu("Edit")
@@ -332,7 +332,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "history":
             captureBar.hideForFramebarWindow()
             library.showHistory(onOpen: { [weak self] in self?.openDocument($0) },
-                                onShare: { [weak self] in self?.shareCapture($0) },
+                                onShare: { [weak self] in self?.shareCapture($0, expected: $1) },
                                 onPin: { [weak self] in self?.overlay.pin($0) },
                                 onPreview: { [weak self] in _ = self?.overlay.restore($0) })
         case "restore":
@@ -544,19 +544,24 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func receiveMovie(_ url: URL, progress: MovieProgress) async throws -> Bool {
+    private func receiveMovie(_ url: URL, progress: MovieProgress, fromEditor: Bool = false) async throws -> Bool {
         do {
             let stored = try await library.store(movieAt: url, progress: progress)
             LocalDiagnostics.shared.record(.movieImported)
             recovery.removeOwnedMovieFolder(url)
-            received(stored)
+            received(stored, showPreview: fromEditor)
             return true
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
             LocalDiagnostics.shared.record(.movieImportFailed, error: error)
-            if let preserved = recovery.preserve(url) {
+            let preserved = recovery.preserve(url)
+            if fromEditor {
+                showError(error)
+                return false
+            }
+            if let preserved {
                 return await recoverMovie(preserved, error: error, progress: progress)
             }
             showError(error)
@@ -614,9 +619,9 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    private func received(_ url: URL) {
+    private func received(_ url: URL, showPreview: Bool = false) {
         studio?.refresh(latest: url, notice: nil)
-        overlay.present(url)
+        overlay.present(url, explicitlyRequested: showPreview)
         if UserDefaults.standard.bool(forKey: "autoCopy") && url.pathExtension.lowercased() == "png" { fileAction("copy", url) }
     }
 
@@ -625,6 +630,8 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "open": openDocument(url)
         case "pin": overlay.pin(url)
         case "share": shareCapture(url)
+        case "cancelShare": sharing.cancel(for: url)
+        case "copyLink": sharing.copyCurrent(for: url)
         case "save": saveCopy(url)
         case "copy":
             _ = CaptureCopy.copyToPasteboard(url, to: .general)
@@ -639,9 +646,22 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func shareCapture(_ url: URL) {
-        captureBar.hideForFramebarWindow()
-        sharing.share(url)
+    private func shareCapture(_ url: URL, expected: SharingFileVersion? = nil) {
+        guard let card = overlay.showShareCard(for: url), !card.linkState.inProgress else { return }
+        guard let version = SharingFileVersion.read(url) else {
+            overlay.updateLink(.failed(LinkSharingError.capture.localizedDescription), for: card)
+            return
+        }
+        guard card.version == version, expected == nil || expected == version else {
+            overlay.refreshMedia(card)
+            overlay.updateLink(.failed(LinkSharingError.changed.localizedDescription), for: card)
+            return
+        }
+        sharing.share(url, expected: version) { [weak self, weak card] state in
+            guard let self, let card else { return }
+            if case .failed = state, card.version != SharingFileVersion.read(url) { self.overlay.refreshMedia(card) }
+            self.overlay.updateLink(state, for: card)
+        }
     }
 
     private func presentRecognition(_ text: String) {
@@ -681,7 +701,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch url.pathExtension.lowercased() {
             case "mp4","mov","m4v":
                 controller = VideoEditorController(url: url) { [weak self] file, progress in
-                    try await self?.receiveMovie(file, progress: progress) ?? false
+                    try await self?.receiveMovie(file, progress: progress, fromEditor: true) ?? false
                 }
             case "snapedit": controller = try ImageEditorController(projectURL: url, onExport: imageResult)
             case "gif": controller = try AnimationPreview(url: url)

@@ -3,11 +3,12 @@ import Darwin
 import Foundation
 
 enum LinkSharingError: LocalizedError {
-    case capture, destination, response, receipt, capacity, refused, busy, offline
+    case capture, changed, destination, response, receipt, capacity, refused, busy, offline
 
     var errorDescription: String? {
         switch self {
         case .capture: return "Choose a saved, nonempty capture and try again."
+        case .changed: return "The capture changed. Review the updated preview and choose Upload link again."
         case .destination: return "The Filebin address could not be verified."
         case .response: return "Filebin did not confirm the operation."
         case .receipt: return "The app could not read or save its Shared Links history."
@@ -27,6 +28,9 @@ struct FilebinReceipt: Identifiable, Codable, Equatable {
     let localName: String
     let remoteName: String
     let createdAt: Date
+    // Present on new links so repeated shares of the same local file can verify and reuse them.
+    var sourceKey: String?
+    var contentHash: String?
     var expiry: Date?
     var state: State = .unconfirmed
 
@@ -116,12 +120,14 @@ final class FilebinTransferDelegate: NSObject, URLSessionDataDelegate, @unchecke
     typealias Reply = (Data, URLResponse)
     private struct Pending {
         let continuation: CheckedContinuation<Reply, Error>
+        let progress: (@Sendable (Int) -> Void)?
+        var lastPercent = -1
         var body = Data()
     }
     private let lock = NSLock()
     private var pending: [Int: Pending] = [:]
 
-    func run(_ task: URLSessionDataTask) async throws -> Reply {
+    func run(_ task: URLSessionDataTask, progress: (@Sendable (Int) -> Void)? = nil) async throws -> Reply {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.withLock {
@@ -130,7 +136,7 @@ final class FilebinTransferDelegate: NSObject, URLSessionDataDelegate, @unchecke
                         continuation.resume(throwing: CancellationError())
                         return
                     }
-                    pending[task.taskIdentifier] = Pending(continuation: continuation)
+                    pending[task.taskIdentifier] = Pending(continuation: continuation, progress: progress)
                     task.resume()
                 }
             }
@@ -138,6 +144,18 @@ final class FilebinTransferDelegate: NSObject, URLSessionDataDelegate, @unchecke
             task.cancel()
             self.finish(task, error: CancellationError())
         }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        guard totalBytesExpectedToSend > 0 else { return }
+        let percent = min(100, Int(Double(totalBytesSent) / Double(totalBytesExpectedToSend) * 100))
+        let notify = lock.withLock { () -> (@Sendable (Int) -> Void)? in
+            guard let previous = pending[task.taskIdentifier]?.lastPercent, percent > previous else { return nil }
+            pending[task.taskIdentifier]?.lastPercent = percent
+            return pending[task.taskIdentifier]?.progress
+        }
+        notify?(percent)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -239,19 +257,27 @@ final class FilebinService {
     }
 
     private struct Inventory: Decodable {
-        struct Bin: Decodable { let id: String; let readonly: Bool }
+        struct Bin: Decodable { let id: String; let readonly: Bool; let bytes: Int64? }
         let bin: Bin
-        let files: [RemoteFile]
+        let files: [RemoteFile]?
+        private enum CodingKeys: String, CodingKey { case bin, files }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            bin = try fields.decode(Bin.self, forKey: .bin)
+            files = try fields.decode([RemoteFile]?.self, forKey: .files)
+        }
     }
 
-    func publish(file: URL, bytes: Int64, sha256: String, receipt: FilebinReceipt) async throws -> Date {
+    func publish(file: URL, bytes: Int64, sha256: String, receipt: FilebinReceipt,
+                 progress: (@Sendable (Int) -> Void)? = nil) async throws -> Date {
         try Task.checkCancellation()
         var upload = try request("POST", receipt, file: true)
         upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         upload.setValue("application/json", forHTTPHeaderField: "Accept")
         upload.setValue(String(bytes), forHTTPHeaderField: "Content-Length")
         upload.setValue(sha256, forHTTPHeaderField: "Content-SHA256")
-        let result = try await transfers.run(session.uploadTask(with: upload, fromFile: file))
+        let result = try await transfers.run(session.uploadTask(with: upload, fromFile: file), progress: progress)
         try Task.checkCancellation()
         guard try status(result, for: upload) == 201,
               result.1.mimeType?.lowercased() == "application/json",
@@ -273,18 +299,30 @@ final class FilebinService {
         }
         // The POST response can report the pre-upload bin count. Verify the actual
         // contents after locking, before making this capability URL available.
+        guard try await confirms(receipt, bytes: bytes, sha256: sha256), expiry > Date() else {
+            throw LinkSharingError.response
+        }
+        return expiry
+    }
+
+    func confirms(_ receipt: FilebinReceipt, bytes: Int64, sha256: String) async throws -> Bool {
         var inventoryRequest = try request("GET", receipt)
         inventoryRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         let inventoryResult = try await transfers.run(session.dataTask(with: inventoryRequest))
         try Task.checkCancellation()
-        guard try status(inventoryResult, for: inventoryRequest) == 200,
+        let code = try status(inventoryResult, for: inventoryRequest)
+        if code == 404 || code == 410 { return false }
+        guard code == 200,
               inventoryResult.1.mimeType?.lowercased() == "application/json",
               let inventory = try? JSONDecoder().decode(Inventory.self, from: inventoryResult.0),
-              inventory.bin.id == receipt.id, inventory.bin.readonly, inventory.files.count == 1,
-              inventory.files[0].matches(receipt, bytes: bytes, sha256: sha256), expiry > Date() else {
+              inventory.bin.id == receipt.id else { throw LinkSharingError.response }
+        // Filebin can return an empty, writable bin description for a missing bin.
+        if !inventory.bin.readonly, inventory.bin.bytes == 0, inventory.files?.isEmpty != false { return false }
+        guard inventory.bin.readonly, let files = inventory.files, files.count == 1,
+              files[0].matches(receipt, bytes: bytes, sha256: sha256) else {
             throw LinkSharingError.response
         }
-        return expiry
+        return true
     }
 
     enum Removal { case deleted, absent }
@@ -315,7 +353,7 @@ final class FilebinStaging: @unchecked Sendable {
 
     init(root: URL) { self.root = root }
 
-    func create(fileExtension: String) throws -> StagedCaptureFile {
+    func create(fileExtension: String, cloning source: Int32? = nil) throws -> StagedCaptureFile {
         try lock.withLock {
             guard !stopping else { throw CancellationError() }
             guard FilebinReceipt.extensions.contains(fileExtension) else { throw LinkSharingError.capture }
@@ -324,6 +362,15 @@ final class FilebinStaging: @unchecked Sendable {
             guard ownsDirectory else { throw LinkSharingError.capture }
             let name = [instance, UUID().uuidString, fileExtension].joined(separator: ".")
             let url = root.appendingPathComponent(name)
+            // An APFS clone freezes these bytes immediately, without writing the recording again.
+            if let source, fclonefileat(source, AT_FDCWD, url.path, UInt32(CLONE_NOOWNERCOPY)) == 0 {
+                let fd = Darwin.open(url.path, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+                if fd >= 0, fchmod(fd, 0o600) == 0 {
+                    return StagedCaptureFile(url: url, fileDescriptor: fd, cloned: true)
+                }
+                if fd >= 0 { _ = Darwin.close(fd) }
+                _ = Darwin.unlink(url.path)
+            }
             let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_EXCL | O_EXLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0 else { throw LinkSharingError.capture }
             return StagedCaptureFile(url: url, fileDescriptor: fd)
@@ -369,7 +416,10 @@ final class StagedCaptureFile {
     let url: URL
     let handle: FileHandle
 
-    init(url: URL, fileDescriptor: Int32) {
+    let cloned: Bool
+
+    init(url: URL, fileDescriptor: Int32, cloned: Bool = false) {
+        self.cloned = cloned
         self.url = url
         handle = FileHandle(fileDescriptor: fileDescriptor, closeOnDealloc: true)
     }
@@ -380,8 +430,36 @@ final class StagedCaptureFile {
         guard fstat(handle.fileDescriptor, &openFile) == 0, lstat(url.path, &namedFile) == 0,
               openFile.st_dev == namedFile.st_dev, openFile.st_ino == namedFile.st_ino,
               openFile.st_uid == geteuid(), openFile.st_nlink == 1,
-              openFile.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), openFile.st_mode & 0o077 == 0 else { return }
+              openFile.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { return }
         _ = Darwin.unlink(url.path)
+    }
+}
+
+struct SharingFileVersion: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modified: timespec
+    let changed: timespec
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        modified = info.st_mtimespec
+        changed = info.st_ctimespec
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size &&
+        lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec &&
+        lhs.changed.tv_sec == rhs.changed.tv_sec && lhs.changed.tv_nsec == rhs.changed.tv_nsec
+    }
+
+    static func read(_ url: URL) -> Self? {
+        var info = stat()
+        guard url.isFileURL, lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return Self(info)
     }
 }
 
@@ -391,7 +469,7 @@ struct SharingSnapshot {
     let bytes: Int64
     let sha256: String
 
-    static func prepare(_ original: URL, staging: FilebinStaging = .shared) throws -> Self {
+    static func prepare(_ original: URL, staging: FilebinStaging = .shared, expected: SharingFileVersion? = nil) throws -> Self {
         let ext = original.pathExtension.lowercased()
         guard original.isFileURL, FilebinReceipt.extensions.contains(ext) else { throw LinkSharingError.capture }
         let scoped = original.startAccessingSecurityScopedResource()
@@ -406,25 +484,32 @@ struct SharingSnapshot {
         guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
             throw LinkSharingError.capture
         }
+        let version = SharingFileVersion(info)
+        if let expected, version != expected { throw LinkSharingError.changed }
         try Task.checkCancellation()
-        let staged = try staging.create(fileExtension: ext)
+        let staged = try staging.create(fileExtension: ext, cloning: info.st_flags == 0 ? fd : nil)
         do {
-            // Bind both preview and upload to the same private bytes, even if the original is edited.
             var bytes: Int64 = 0
             var digest = SHA256()
+            let input = staged.cloned ? staged.handle : source
             while true {
                 try Task.checkCancellation()
-                guard let chunk = try source.read(upToCount: 1_048_576), !chunk.isEmpty else { break }
-                try staged.handle.write(contentsOf: chunk)
+                guard let chunk = try input.read(upToCount: 1_048_576), !chunk.isEmpty else { break }
+                if !staged.cloned { try staged.handle.write(contentsOf: chunk) }
                 bytes += Int64(chunk.count)
                 digest.update(data: chunk)
             }
+            guard version == SharingFileVersion.read(original) else { throw LinkSharingError.changed }
             guard bytes > 0 else { throw LinkSharingError.capture }
             return Self(staged: staged, bytes: bytes, sha256: digest.finalize().map { String(format: "%02x", $0) }.joined())
         } catch {
             staged.discard()
             throw error
         }
+    }
+
+    static func key(for original: URL) -> String {
+        SHA256.hash(data: Data(original.standardizedFileURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     func discard() { staged.discard() }

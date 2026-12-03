@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import ImageIO
+import SwiftUI
 
 @MainActor
 enum VideoEditorSelfTest {
@@ -15,6 +16,7 @@ enum VideoEditorSelfTest {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
         try verifyLongClickRecording(in: folder)
+        try await FollowClickColorSelfTest.run(in: folder)
         try await FollowClickMotionSelfTest.run(in: folder)
         try await VideoEffectsGapSelfTest.run(in: folder)
         let input = folder.appendingPathComponent("Bands.mp4")
@@ -270,39 +272,100 @@ enum VideoEditorSelfTest {
               views(NSTextField.self).contains(where: { $0.stringValue.hasPrefix("The timed zoom is outside") }) else {
             throw Failure("Trimming out the timed zoom lost the range or gave no feedback.")
         }
-        if hasClicks {
-            select("Off", in: mode)
-            select("Animated GIF · 12 fps", in: format)
-            guard let save = views(NSButton.self).first(where: { $0.title == "Save edited copy" }),
-                  let cancel = views(NSButton.self).first(where: { $0.title == "Cancel export" }),
-                  let bar = views(NSProgressIndicator.self).first else { throw Failure("Missing export controls.") }
-            let historyFolder = FileManager.default.temporaryDirectory.appendingPathComponent("FramebarProgressTest-" + UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: historyFolder) }
-            let history = CaptureLibrary(storageDirectory: historyFolder)
-            var importPercent = [Int]()
-            importEdited = { output, progress in
-                defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
-                let observe = MovieProgress { _, fraction in
-                    guard let fraction else { return }
-                    progress.report(fraction)
-                    let percent = Int((bar.doubleValue * 100).rounded())
-                    if !bar.isHidden, cancel.isEnabled, !cancel.isHidden,
-                       views(NSTextField.self).contains(where: { $0.stringValue.hasSuffix("· \(percent)%") }) {
-                        importPercent.append(percent)
-                    }
+        select("Off", in: mode)
+        if hasClicks { select("Animated GIF · 12 fps", in: format) }
+        guard let save = views(NSButton.self).first(where: { $0.title == "Save" }),
+              let cancel = views(NSButton.self).first(where: { $0.title == "Cancel export" }),
+              let bar = views(NSProgressIndicator.self).first else { throw Failure("Missing Save controls.") }
+        let menuSave = NSMenuItem(title: "Save", action: NSSelectorFromString("saveDocument:"), keyEquivalent: "s")
+        guard save.action == menuSave.action, editor.validateMenuItem(menuSave) else {
+            throw Failure("Save and File → Save did not use the same action.")
+        }
+
+        let suite = "FramebarEditedSave-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "overlayEnabled")
+        let historyFolder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { try? FileManager.default.removeItem(at: historyFolder) }
+        let history = CaptureLibrary(storageDirectory: historyFolder, defaults: defaults)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let overlay = OverlayController(defaults: defaults) { action, file in
+            if action == "copy" { _ = CaptureCopy.copyToPasteboard(file, to: board) }
+        }
+        // Exercise the real corner card offscreen, without touching the user's clipboard.
+        overlay.hide()
+        let busyCard = hasClicks ? nil : overlay.showShareCard(for: file)
+        if let busyCard { overlay.updateLink(.uploading(50), for: busyCard) }
+        let original = try Data(contentsOf: file)
+        var importPercent = [Int]()
+        var changeEditDuringSave = !hasClicks
+        var rejectSave = hasClicks
+        importEdited = { output, progress in
+            defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+            if rejectSave { return false }
+            let observe = MovieProgress { _, fraction in
+                guard let fraction else { return }
+                progress.report(fraction)
+                let percent = Int((bar.doubleValue * 100).rounded())
+                if !bar.isHidden, cancel.isEnabled, !cancel.isHidden,
+                   views(NSTextField.self).contains(where: { $0.stringValue.hasSuffix("· \(percent)%") }) {
+                    importPercent.append(percent)
                 }
-                _ = try await history.store(movieAt: output, progress: observe)
-                return true
             }
-            defer { importEdited = nil }
-            _ = save.sendAction(save.action, to: save.target)
+            let stored = try await history.store(movieAt: output, progress: observe)
+            overlay.present(stored, explicitlyRequested: true)
+            if changeEditDuringSave { timeline.onChange?(.start, end * 0.3) }
+            return true
+        }
+        defer { importEdited = nil }
+        func saveAndWait(viaMenu: Bool = false) async throws {
+            if viaMenu {
+                guard let action = menuSave.action, editor.window?.firstResponder?.tryToPerform(action, with: menuSave) == true else {
+                    throw Failure("File → Save could not reach the editor from its responder chain.")
+                }
+            } else { _ = save.sendAction(save.action, to: save.target) }
+            guard !editor.validateMenuItem(menuSave), !save.isEnabled else {
+                throw Failure("Save allowed a second export while saving.")
+            }
             let deadline = ContinuousClock.now.advanced(by: .seconds(30))
             while !save.isEnabled, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
-            guard history.latest?.pathExtension == "gif", importPercent.first == 94, importPercent.last == 99,
-                  save.isEnabled, cancel.isHidden, bar.isHidden,
-                  views(NSTextField.self).contains(where: { $0.stringValue == "Edited copy saved · 100%" }) else {
-                throw Failure("The editor did not keep measured save progress visible until its edited copy reached History.")
+            guard save.isEnabled else { throw Failure("The editor did not finish saving.") }
+        }
+        if rejectSave {
+            try await saveAndWait()
+            guard editor.window?.isDocumentEdited == true, editor.validateMenuItem(menuSave), history.latest == nil else {
+                throw Failure("A failed save closed the editor or accepted the unsaved edits.")
             }
+            rejectSave = false
+        }
+        try await saveAndWait(viaMenu: !hasClicks)
+        if changeEditDuringSave {
+            guard editor.validateMenuItem(menuSave), editor.window?.isDocumentEdited == true,
+                  history.entries.count == 1 else { throw Failure("Saving discarded newer edits.") }
+            changeEditDuringSave = false
+            try await saveAndWait()
+        }
+        if let busyCard {
+            overlay.present(file)
+            overlay.updateLink(.failed("Test operation ended"), for: busyCard)
+        }
+        // An automatic capture must not displace the explicit edit before it can be used.
+        overlay.present(file)
+        guard let stored = history.latest, stored.pathExtension == (hasClicks ? "gif" : "mp4"),
+              importPercent.first == 94, importPercent.last == 99,
+              !editor.validateMenuItem(menuSave), (try Data(contentsOf: file)) == original,
+              let card = NSApp.windows.compactMap({ ($0.contentView as? NSHostingView<OverlayCard>)?.rootView.model })
+                .first(where: { $0.url == stored }) else {
+            throw Failure("Save did not finish, close the editor and deliver the edited file to the corner.")
+        }
+        defer { card.action("dismiss") }
+        card.action("copy")
+        let copied = board.readObjects(forClasses: [NSURL.self], options: nil) as? [URL]
+        guard copied?.first?.resolvingSymlinksInPath() == stored.resolvingSymlinksInPath(),
+              FileManager.default.fileExists(atPath: stored.path) else {
+            throw Failure("The edited corner card did not copy the saved file.")
         }
     }
 
@@ -454,11 +517,13 @@ enum VideoEditorSelfTest {
 
     static func writeBands(to url: URL, width w: Int = 192, height h: Int = 96, frameCount: Int = 36,
                            frameStep: CMTime = CMTime(value: 1, timescale: 12),
+                           colorProperties: [String: Any]? = nil,
                            drawMotion: ((CVPixelBuffer, Int) throws -> Void)? = nil) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: url.pathExtension == "mp4" ? .mp4 : .mov)
         var settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: w, AVVideoHeightKey: h
         ]
+        settings[AVVideoColorPropertiesKey] = colorProperties
         if drawMotion != nil {
             settings[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey: 8_000_000, AVVideoMaxKeyFrameIntervalKey: 1]
         }

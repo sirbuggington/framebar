@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 enum LinkSharingSelfTest {
     struct Failure: LocalizedError {
@@ -13,10 +13,16 @@ enum LinkSharingSelfTest {
         let capture = directory.appendingPathComponent("Synthetic Example.png")
         try Data("abc".utf8).write(to: capture)
         let staging = FilebinStaging(root: directory.appendingPathComponent("staging"))
-        let snapshot = try SharingSnapshot.prepare(capture, staging: staging)
+        let originalVersion = SharingFileVersion.read(capture)
+        let snapshot = try SharingSnapshot.prepare(capture, staging: staging, expected: originalVersion)
         defer { snapshot.discard() }
         try verifyStaging(staging, capture: capture, live: snapshot)
         try Data("edited".utf8).write(to: capture)
+        do {
+            let replaced = try SharingSnapshot.prepare(capture, staging: staging, expected: originalVersion)
+            replaced.discard()
+            throw Failure(check: "shared a replacement behind the old preview")
+        } catch LinkSharingError.changed {}
         let receipt = try FilebinReceipt(localName: capture.lastPathComponent, fileExtension: "png")
         let otherReceipt = try FilebinReceipt(localName: capture.lastPathComponent, fileExtension: "png")
         let endpoint = try receipt.endpoint(file: true)
@@ -124,8 +130,71 @@ enum LinkSharingSelfTest {
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {}
         guard mock.requests == ["POST"] else { throw Failure(check: "locked after cancellation") }
+        try await verifyCornerUpload(in: directory, service: service)
         try history.update { $0.removeAll() }
         guard try history.read().isEmpty else { throw Failure(check: "removal persisted") }
+    }
+
+    @MainActor private static func verifyCornerUpload(in directory: URL, service: FilebinService) async throws {
+        let file = directory.appendingPathComponent("Corner.png")
+        let other = directory.appendingPathComponent("Other.png")
+        try Data("abc".utf8).write(to: file)
+        try Data("abc".utf8).write(to: other)
+        let mock = LinkSharingMockProtocol.script
+        let history = FilebinHistory(directory: directory.appendingPathComponent("corner-history"))
+        var copied = [URL]()
+        var updates = [(URL, CornerLinkState)]()
+        var clipboardWorks = false
+        let controller = LinkSharingController(history: history, service: service, writeLink: { link in
+            if clipboardWorks { copied.append(link) }
+            return clipboardWorks
+        })
+        func share(_ url: URL) { controller.share(url) { updates.append((url, $0)) } }
+        func waitUntil(_ predicate: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while !predicate() {
+                guard ContinuousClock.now < deadline else { throw Failure(check: "corner update timed out") }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        let windows = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        mock.reset(.success)
+        share(file)
+        guard updates.first?.0 == file, updates.first?.1 == .preparing else { throw Failure(check: "no immediate corner feedback") }
+        try await waitUntil { !controller.cornerState.inProgress }
+        guard case let .ready(first, false) = controller.cornerState, mock.requests == ["POST", "PUT", "GET"],
+              copied.isEmpty, try history.read().count == 1,
+              Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init)) == windows else {
+            throw Failure(check: "verified link, recoverable clipboard failure or unexpected popup")
+        }
+        clipboardWorks = true
+        controller.copyCurrent(for: file)
+        guard try copied == [first.endpoint()] else { throw Failure(check: "corner copy retry") }
+        mock.reset(.success)
+        share(file)
+        try await waitUntil { !controller.cornerState.inProgress }
+        guard case .ready(first, true) = controller.cornerState, mock.requests == ["GET"] else {
+            throw Failure(check: "a repeated share uploaded the same bytes again")
+        }
+        mock.reset(.firstInventoryGone)
+        share(file)
+        try await waitUntil { !controller.cornerState.inProgress }
+        guard case let .ready(second, true) = controller.cornerState, first.id != second.id, try history.read() == [second],
+              mock.requests == ["GET", "POST", "PUT", "GET"] else { throw Failure(check: "removed link reused") }
+
+        // Starting another share must not transfer the busy capture or cancel the original.
+        mock.reset(.stall)
+        share(other)
+        try await waitUntil { mock.requests == ["POST"] }
+        share(file)
+        guard controller.currentURL == other, updates.last?.0 == file,
+              case .failed = updates.last?.1 else { throw Failure(check: "busy click stole a running upload") }
+        controller.cancel(for: file)
+        mock.reset(.absent)
+        controller.cancel(for: other)
+        try await waitUntil { !controller.cornerState.inProgress }
+        guard case .failed = controller.cornerState, try history.read().contains(where: { $0.state == .unconfirmed }),
+              copied.count == 3 else { throw Failure(check: "canceled upload copied a link or lost recovery") }
     }
 
     private static func verifyHistoryTransactions(at directory: URL, existing: FilebinReceipt) async throws {
@@ -194,6 +263,8 @@ enum LinkSharingSelfTest {
         try stale.handle.write(contentsOf: Data("abandoned".utf8))
         // Process death closes the descriptor without running normal cleanup.
         try stale.handle.close()
+        // A crash can occur after cloning but before tightening permissions on this private file.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: stale.url.path)
         let unrelated = first.root.appendingPathComponent("leave-alone.png")
         try Data("unrelated".utf8).write(to: unrelated)
         let link = first.root.appendingPathComponent(UUID().uuidString + "." + UUID().uuidString + ".png")
@@ -221,7 +292,7 @@ enum LinkSharingSelfTest {
 
 private final class LinkSharingScript: @unchecked Sendable {
     enum Mode {
-        case success, absent, badHash, wrongHost, badExpiry, wrongBin, redirect, html, wrongBytes, capacity, lockRefused, stall
+        case success, absent, firstInventoryGone, badHash, wrongHost, badExpiry, wrongBin, redirect, html, wrongBytes, capacity, lockRefused, stall
         case htmlAbsent, wrongHostAbsent, htmlDeletion
         case largeDeclaredResponse, largeStreamedResponse
         case unlockedInventory, otherInventoryBin, emptyInventory, extraInventoryFile
@@ -295,6 +366,7 @@ private final class LinkSharingMockProtocol: URLProtocol {
                 client?.urlProtocol(self, didFailWithError: LinkSharingSelfTest.Failure(check: "inventory destination or headers"))
                 return
             }
+            if mode == .firstInventoryGone && Self.script.requests == ["GET"] { status = 404 }
             type = "application/json"
             let bin: [String: Any] = ["id": mode == .otherInventoryBin ? "wrong" : url.lastPathComponent,
                                       "readonly": mode != .unlockedInventory]

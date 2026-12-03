@@ -3,7 +3,7 @@ import AVFoundation
 import AVKit
 
 @MainActor
-final class VideoEditorController: NSWindowController, NSWindowDelegate {
+final class VideoEditorController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     private let url: URL
     private let defaults: UserDefaults
     private let onExport: (URL, MovieProgress) async throws -> Bool
@@ -263,12 +263,13 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
         progress.maxValue = 1
         full(progress, in: footer)
         progress.isHidden = true
-        save.title = "Save edited copy"
+        save.title = "Save"
+        save.toolTip = "Save an edited copy to History and show it in the corner to copy or drag."
         save.bezelStyle = .rounded
         save.keyEquivalent = "s"
         save.keyEquivalentModifierMask = .command
         save.target = self
-        save.action = #selector(exportCopy)
+        save.action = #selector(saveDocument(_:))
         save.isEnabled = false
         cancel.title = "Cancel export"
         cancel.bezelStyle = .rounded
@@ -697,8 +698,12 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
         refreshComposition()
     }
 
-    @objc private func exportCopy() {
-        guard let source, exportTask == nil else { return }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem.action != #selector(saveDocument(_:)) || (save.isEnabled && !closed && window?.attachedSheet == nil)
+    }
+
+    @objc func saveDocument(_ sender: Any?) {
+        guard let source, !closed, exportTask == nil, window?.attachedSheet == nil else { return }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("FramebarVideoExport-" + UUID().uuidString, isDirectory: true)
         let gif = exportsGIF
         let output = folder.appendingPathComponent(url.deletingPathExtension().lastPathComponent + " Edited").appendingPathExtension(gif ? "gif" : "mp4")
@@ -736,14 +741,19 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
                     }
                     try Task.checkCancellation()
                     guard let self, !self.closed else { throw CancellationError() }
-                    if try await self.onExport(output, saveProgress.part(0.94...1, "Saving to history")) {
-                        self.savedDraft = exportingDraft
-                        self.status.stringValue = "Edited copy saved · 100%"
-                    } else {
-                        self.status.stringValue = "Save wasn't completed. You can try again."
-                    }
+                    let saved = try await self.onExport(output, saveProgress.part(0.94...1, "Saving to history"))
                     self.exportFolder = nil
-                    self.window?.isDocumentEdited = self.hasUnsavedChanges
+                    if saved {
+                        self.savedDraft = exportingDraft
+                        self.window?.isDocumentEdited = self.hasUnsavedChanges
+                        if self.hasUnsavedChanges {
+                            self.status.stringValue = "Copy saved. Your newer edits are still open."
+                        } else {
+                            self.close()
+                        }
+                    } else {
+                        self.status.stringValue = "Couldn’t save to History. Your edit is still open."
+                    }
                 } catch {
                     try? FileManager.default.removeItem(at: folder)
                     self?.exportFolder = nil

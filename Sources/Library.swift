@@ -327,7 +327,7 @@ final class CaptureLibrary: ObservableObject {
         try moveToTrash(folder)
     }
 
-    func showHistory(onOpen: @escaping (URL) -> Void, onShare: @escaping (URL) -> Void,
+    func showHistory(onOpen: @escaping (URL) -> Void, onShare: @escaping (URL, SharingFileVersion?) -> Void,
                      onPin: @escaping (URL) -> Void, onPreview: @escaping (URL) -> Void) {
         prune()
         let content = LibraryHistoryView(library: self, onOpen: onOpen, onShare: onShare, onPin: onPin, onPreview: onPreview)

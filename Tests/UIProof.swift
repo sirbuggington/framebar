@@ -76,6 +76,12 @@ enum UIProof {
         overlayWindow.contentView = host
         overlayWindow.setContentSize(CGSize(width: 228, height: 192))
         try await write(host, named: "preview", to: destination)
+        var shared = try FilebinReceipt(localName: "Example", fileExtension: "png")
+        shared.expiry = .distantFuture
+        shared.state = .shared
+        model.linkState = .ready(shared, copied: true)
+        overlayWindow.setContentSize(CGSize(width: 224, height: 185))
+        try await write(host, named: "preview-public-link", to: destination)
     }
 
     static func renderNative(into destination: URL) async throws {
@@ -149,7 +155,7 @@ enum UIProof {
         history.isReleasedWhenClosed = false
         history.title = "Capture History"
         history.contentViewController = NSHostingController(rootView:
-            LibraryHistoryView(library: library, onOpen: { _ in }, onShare: { _ in }, onPin: { _ in }, onPreview: { _ in }))
+            LibraryHistoryView(library: library, onOpen: { _ in }, onShare: { _, _ in }, onPin: { _ in }, onPreview: { _ in }))
         history.setContentSize(NSSize(width: 640, height: 360))
         defer { history.close() }
         await capture(history, "history")

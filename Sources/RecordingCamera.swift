@@ -312,33 +312,46 @@ enum RecordingExport {
                       progress: MovieProgress = .silent) async throws {
         let options = RecordingRenderOptions(fps: fps, quality: quality, position: position, size: size,
                                              shape: shape, clickStyle: clickStyle, highlight: highlight, clicks: clicks)
-        if !options.hasClickOverlay && (shape == .rectangle || position == .fullFrame) {
-            // An AVFoundation export can leave an incomplete file on failure.
-            // Give it a private path so the frame renderer always starts fresh.
-            let firstPass = destination.deletingLastPathComponent().appendingPathComponent("Layers-" + UUID().uuidString + ".mp4")
-            defer { try? FileManager.default.removeItem(at: firstPass) }
-            let exported: Bool
-            do {
-                exported = try await layered(screen: screen, camera: camera, screenStart: screenStart,
-                                             options: options, destination: firstPass, progress: progress)
-            } catch let issue as CameraFailure {
-                // Missing input or time overlap cannot be repaired by a new encoder.
-                throw issue
-            } catch {
-                try Task.checkCancellation()
-                if error is CancellationError { throw error }
-                LocalDiagnostics.shared.record(.cameraExportRetry, error: error)
-                exported = false
+        // Each encoder gets a fresh private output. A failed hardware or
+        // pixel-format negotiation must not prevent a compatible second attempt.
+        let folder = destination.deletingLastPathComponent()
+        let direct = folder.appendingPathComponent("Inset-" + UUID().uuidString + ".mp4")
+        defer { try? FileManager.default.removeItem(at: direct) }
+        do {
+            try await rendered(screen: screen, camera: camera, screenStart: screenStart, options: options,
+                               destination: direct, progress: progress)
+        } catch {
+            try checkCameraRetry(error)
+            try? FileManager.default.removeItem(at: direct)
+            if !options.hasClickOverlay && (shape == .rectangle || position == .fullFrame) {
+                let layers = folder.appendingPathComponent("Layers-" + UUID().uuidString + ".mp4")
+                defer { try? FileManager.default.removeItem(at: layers) }
+                let exported: Bool
+                do {
+                    exported = try await layered(screen: screen, camera: camera, screenStart: screenStart,
+                                                 options: options, destination: layers, progress: progress)
+                } catch {
+                    try checkCameraRetry(error)
+                    exported = false
+                }
+                if exported {
+                    try Task.checkCancellation()
+                    try FileManager.default.moveItem(at: layers, to: destination)
+                    return
+                }
             }
-            if exported {
-                try Task.checkCancellation()
-                try FileManager.default.moveItem(at: firstPass, to: destination)
-                return
-            }
+            try await rendered(screen: screen, camera: camera, screenStart: screenStart, options: options,
+                               destination: destination, progress: progress, directCamera: false)
+            return
         }
         try Task.checkCancellation()
-        try await rendered(screen: screen, camera: camera, screenStart: screenStart, options: options,
-                           destination: destination, progress: progress)
+        try FileManager.default.moveItem(at: direct, to: destination)
+    }
+
+    private static func checkCameraRetry(_ error: Error) throws {
+        try Task.checkCancellation()
+        if error is CancellationError || error is CameraFailure { throw error }
+        LocalDiagnostics.shared.record(.cameraExportRetry, error: error)
     }
 
     private static func layered(screen: URL, camera: RecordingCameraClip, screenStart: TimeInterval,

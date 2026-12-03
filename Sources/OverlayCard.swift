@@ -49,6 +49,8 @@ final class OverlayPreviewPanel: NSPanel {
 @MainActor
 final class OverlayCardModel: NSObject, ObservableObject {
     @Published var media: OverlayMedia?
+    @Published var linkState = CornerLinkState.idle
+    var version: SharingFileVersion?
     let url: URL
     let action: (String) -> Void
     private let hover: (Bool) -> Void
@@ -63,6 +65,7 @@ final class OverlayCardModel: NSObject, ObservableObject {
 
     init(url: URL, action: @escaping (String) -> Void, hover: @escaping (Bool) -> Void) {
         self.url = url
+        self.version = SharingFileVersion.read(url)
         self.action = action
         self.hover = hover
     }
@@ -80,7 +83,7 @@ final class OverlayCardModel: NSObject, ObservableObject {
     func contextMenu() -> NSMenu {
         let menu = NSMenu()
         var items = [(openTitle, "open"),
-                     ("Copy", "copy"), ("Save As…", "save"), ("Share…", "share")]
+                     ("Copy", "copy"), ("Save As…", "save"), ("Upload to Filebin & Copy Public Link", "share")]
         if offersStillActions { items.append(("Copy Text", "ocr")); items.append(("Pin to Screen", "pin")) }
         items.append(("Dismiss Preview", "dismiss"))
         for (title, id) in items {
@@ -145,9 +148,13 @@ struct OverlayCard: View {
             .padding(.horizontal, 4).padding(.top, 5)
             .help([model.url.lastPathComponent, model.media?.detail].compactMap { $0 }.joined(separator: " · "))
 
+            if model.linkState != .idle {
+                linkFeedback
+                    .padding(.horizontal, 4).padding(.top, 3)
+            }
             HStack(spacing: 2) {
                 actionButton("Copy", "square.on.square", "copy")
-                actionButton("Share", "square.and.arrow.up", "share")
+                linkAction
                 Spacer(minLength: 1)
                 Menu {
                     Button(model.openTitle) { model.action("open") }
@@ -171,6 +178,43 @@ struct OverlayCard: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.16)).allowsHitTesting(false) }
         .onHover { model.setHover($0) }
+    }
+
+    @ViewBuilder private var linkFeedback: some View {
+        if case let .ready(row, _) = model.linkState, let url = try? row.endpoint() {
+            Text(url.absoluteString).lineLimit(1).truncationMode(.middle)
+                .font(.caption.monospaced()).help(url.absoluteString)
+                .accessibilityLabel(model.linkState.label + ". " + url.absoluteString)
+        } else {
+            Text(model.linkState.label).font(.caption).lineLimit(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.updatesFrequently).help(model.linkState.label)
+        }
+    }
+
+    @ViewBuilder private var linkAction: some View {
+        switch model.linkState {
+        case let .ready(_, copied):
+            actionButton(copied ? "Link copied" : "Copy link", copied ? "checkmark" : "link", "copyLink")
+                .accessibilityLabel("Copy public link again").help("Copy public link again")
+        case .preparing, .uploading, .verifying:
+            actionButton("Cancel", "xmark", "cancelShare").accessibilityLabel("Cancel upload")
+        case .cancelling:
+            Text("Finishing…").font(.caption).foregroundStyle(.secondary)
+        case .idle, .failed:
+            Button { model.action("share") } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "link")
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Upload link").fontWeight(.medium)
+                        Text("Public via Filebin").font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                }.fixedSize().padding(.horizontal, 3).frame(height: 29)
+            }
+            .buttonStyle(OverlayActionStyle())
+            .accessibilityLabel("Upload to Filebin and copy public link")
+            .help("Upload this capture to Filebin. Anyone with the link can view or delete it.")
+        }
     }
 
     private func actionButton(_ title: String, _ symbol: String, _ id: String) -> some View {

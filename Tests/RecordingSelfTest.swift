@@ -56,6 +56,7 @@ enum RecordingSelfTest {
         let composite = folder.appendingPathComponent("Composite.mp4")
         let gif = folder.appendingPathComponent("Composite.gif")
         try await VideoEditorSelfTest.writeBands(to: bands)
+        try await checkCameraWarmup(bands: bands, folder: folder)
         try await checking("Camera late-success and wait lifecycle") {
             try await checkCameraLateSuccess(bands: bands, folder: folder)
         }
@@ -184,6 +185,89 @@ enum RecordingSelfTest {
               RecordingController.permitsScreenFallback(camera: true, position: .bottomRight),
               RecordingController.permitsScreenFallback(camera: false, position: .fullFrame) else {
             throw RecordingFailure("A stopped full-frame camera recording could publish the private screen to History.")
+        }
+    }
+
+    private static func checkCameraWarmup(bands: URL, folder: URL) async throws {
+        let denial = NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userDeclined.rawValue)
+        let probe = RecordingScreenProbe()
+        probe.samples.continuation.yield(()) // First picture precedes the authorization callback.
+        do {
+            try await probe.waitForPicture { throw denial }
+            throw RecordingFailure("An early screen picture allowed the camera to open after a denied start.")
+        } catch let error as NSError where error == denial {}
+        let empty = RecordingScreenProbe()
+        empty.samples.continuation.finish()
+        do {
+            try await empty.waitForPicture {}
+            throw RecordingFailure("An authorized screen with no picture allowed camera startup.")
+        } catch is CancellationError {}
+
+        // Stop during warmup and rejection of the actual screen writer can
+        // both leave an open camera file. Do not import it or delete it early.
+        for failedStart in [false, true] {
+            var received: Error?, imported = false
+            let controller = RecordingController(onFinish: { _, _ in imported = true; return true },
+                onError: { received = $0 }, onState: { _ in }, onSavingProgress: { _ in })
+            let (directory, camera) = try controller.beginSimulatedRun(options: testRecordingChoices(camera: true),
+                movieSample: nil, cameraSample: bands, writerState: failedStart ? .starting : .idle)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            controller.simulateCameraPreparation(screenStarting: failedStart)
+            if failedStart {
+                controller.simulateScreenWriterClosed(success: false, error: CameraFailure.sessionStart)
+            } else { controller.stop() }
+            guard FileManager.default.fileExists(atPath: directory.path), received == nil, !imported else {
+                throw RecordingFailure("Camera warmup cleanup ran before the camera writer closed.")
+            }
+            camera?.fileOutput(AVCaptureMovieFileOutput(), didFinishRecordingTo: directory.appendingPathComponent("Camera.mov"), from: [], error: nil)
+            guard await waitUntil({ !controller.isBusy }), !FileManager.default.fileExists(atPath: directory.path),
+                  !imported, failedStart ? (received as? CameraFailure == .sessionStart) : (received is CancellationError) else {
+                throw RecordingFailure("Camera-only preroll was retained or its startup result was lost.")
+            }
+        }
+
+        let defaultsName = "FramebarWarmup-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let recovery = CameraSourceRecovery(root: folder.appendingPathComponent("Warmup Recovery"), defaults: defaults)
+        var recovered: Error?
+        let controller = RecordingController(onFinish: { _, _ in false }, onError: { recovered = $0 },
+            onState: { _ in }, onSavingProgress: { _ in }, sourceRecovery: recovery)
+        let (directory, warmCamera) = try controller.beginSimulatedRun(options: testRecordingChoices(camera: true),
+            movieSample: nil, cameraSample: bands, writerState: .starting)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let partial = Data([1, 4, 9])
+        try partial.write(to: directory.appendingPathComponent("Recording.mp4"))
+        controller.simulateCameraPreparation(screenStarting: true)
+        controller.simulateScreenWriterClosed(success: false, error: RecordingFailure("Simulated screen writer failure."))
+        warmCamera?.fileOutput(AVCaptureMovieFileOutput(), didFinishRecordingTo: directory.appendingPathComponent("Camera.mov"), from: [], error: nil)
+        guard await waitUntil({ !controller.isBusy }), let failure = recovered as? RecordingRecoveryError,
+              try Data(contentsOf: failure.folder.appendingPathComponent("Recording.mp4")) == partial,
+              !FileManager.default.fileExists(atPath: failure.folder.appendingPathComponent("Camera.mov").path) else {
+            throw RecordingFailure("Camera warmup cleanup discarded a nonempty interrupted screen or retained the unused camera preroll.")
+        }
+
+        let cameraURL = folder.appendingPathComponent("Camera preroll.mov")
+        try await VideoEditorSelfTest.writeBands(to: cameraURL, frameCount: 48) { buffer, index in
+            CVPixelBufferLockBaseAddress(buffer, [])
+            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+            let pixels = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt32.self)
+            let count = CVPixelBufferGetBytesPerRow(buffer) * CVPixelBufferGetHeight(buffer) / 4
+            // Red during warmup, green as screen recording starts, then yellow;
+            // the screen alone is blue at the sampled location.
+            pixels.update(repeating: index < 12 ? 0xffff0000 : index < 24 ? 0xff00ff00 : 0xffffe000, count: count)
+        }
+        let movie = folder.appendingPathComponent("First camera frame.mp4")
+        try await RecordingExport.inset(screen: bands, camera: .init(url: cameraURL, startUptime: 10),
+            screenStart: 11.5, fps: 12, destination: movie)
+        let images = AVAssetImageGenerator(asset: AVURLAsset(url: movie))
+        images.requestedTimeToleranceBefore = .zero
+        images.requestedTimeToleranceAfter = .zero
+        let first = try VideoEditorSelfTest.pixel(try await images.image(at: .zero).image, x: 0.86, y: 0.86)
+        let later = try VideoEditorSelfTest.pixel(try await images.image(at: .init(value: 9, timescale: 12)).image, x: 0.86, y: 0.86)
+        guard Int(first[1]) > Int(first[0]) + 110, Int(first[1]) > Int(first[2]) + 110,
+              Int(later[0]) > Int(later[2]) + 110, Int(later[1]) > Int(later[2]) + 110 else {
+            throw RecordingFailure("The first inset was missing, frozen, or showed camera footage from before recording. First \(first), later \(later).")
         }
     }
 

@@ -192,21 +192,33 @@ enum FramebarTests {
         }
         let fixture = dir.appendingPathComponent("synthetic.png")
         try png.write(to: fixture)
-        try await verifyProviderRoundTrip(fixture, bytes: png)
+        var issues: [String] = []
+        do { try await verifyProviderRoundTrip(fixture, bytes: png) }
+        catch { issues.append("Image: " + error.localizedDescription) }
         let movie = dir.appendingPathComponent("synthetic.mp4")
         try await VideoEditorSelfTest.writeBands(to: movie, width: 3840, height: 2160, frameCount: 3)
         let source = try await VideoEditorSource.load(movie)
         guard source.displaySize == CGSize(width: 3840, height: 2160) else { throw SmokeFailure(message: "The generated movie was not 4K.") }
-        try await verifyProviderRoundTrip(movie, bytes: Data(contentsOf: movie))
+        do { try await verifyProviderRoundTrip(movie, bytes: Data(contentsOf: movie)) }
+        catch { issues.append("Video: " + error.localizedDescription) }
+        if !issues.isEmpty { throw SmokeFailure(message: issues.joined(separator: " · ")) }
     }
 
     private static func verifyProviderRoundTrip(_ fixture: URL, bytes: Data) async throws {
+        let started = ContinuousClock.now
         let snapshot = try SharingSnapshot.prepare(fixture)
         defer { snapshot.discard() }
         let receipt = try FilebinReceipt(localName: "Synthetic", fileExtension: fixture.pathExtension)
         let provider = FilebinService()
         do {
             _ = try await provider.publish(file: snapshot.file, bytes: snapshot.bytes, sha256: snapshot.sha256, receipt: receipt)
+            let shared = ContinuousClock.now
+            guard try await provider.confirms(receipt, bytes: snapshot.bytes, sha256: snapshot.sha256) else {
+                throw SmokeFailure(message: "The existing link could not be verified.")
+            }
+            print("Live " + fixture.pathExtension + " · " + String(bytes.count) + " bytes · new link " +
+                  String(describing: started.duration(to: shared)) + " · verify existing " +
+                  String(describing: shared.duration(to: .now)))
             let session = URLSession(configuration: .ephemeral)
             defer { session.invalidateAndCancel() }
             var request = URLRequest(url: try receipt.endpoint())

@@ -78,7 +78,9 @@ private struct OverlayPreferences: Equatable {
 @MainActor
 final class OverlayController: NSObject {
     private let onAction: (String, URL) -> Void
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private var card: OverlayCardModel?
+    private var queuedPreview: (url: URL, explicitlyRequested: Bool)?
     private var lastURL: URL?
     private var preview: NSPanel?
     private var previewScreen: NSScreen?
@@ -86,7 +88,8 @@ final class OverlayController: NSObject {
     private var dismissTimer: Timer?
     private var wantsPreview = false
     private var hovering = false
-    private var settings = OverlayPreferences(.standard)
+    private var showingRequestedPreview = false
+    private var settings: OverlayPreferences
     private var hiddenBySettings = false
     private var captureDepth = 0
     private var pins: [OverlayPinPanel] = []
@@ -97,23 +100,31 @@ final class OverlayController: NSObject {
         captureDepth == 0 && (isPreviewVisible || isPreviewTemporarilyHidden)
     }
 
-    init(onAction: @escaping (String, URL) -> Void) {
+    init(defaults: UserDefaults = .standard, onAction: @escaping (String, URL) -> Void) {
+        self.defaults = defaults
+        self.settings = OverlayPreferences(defaults)
         self.onAction = onAction
         super.init()
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
     }
 
-    func present(_ url: URL) {
+    func present(_ url: URL, explicitlyRequested: Bool = false) {
         guard url.isFileURL else { return }
+        settings = OverlayPreferences(defaults)
+        if explicitlyRequested { isPreviewTemporarilyHidden = false }
+        if let card, !isPreviewTemporarilyHidden,
+           card.linkState.inProgress || (showingRequestedPreview && !explicitlyRequested && !hiddenBySettings) {
+            if explicitlyRequested || (settings.enabled && queuedPreview?.explicitlyRequested != true) {
+                queuedPreview = (url, explicitlyRequested)
+            }
+        } else if explicitlyRequested || settings.enabled {
+            displayPreview(url, explicitlyRequested: explicitlyRequested)
+        } else {
+            dismissPreview()
+        }
         lastURL = url
         defaults.set(url.path, forKey: "overlayLastPreviewPath")
-        settings = OverlayPreferences(defaults)
-        guard settings.enabled else {
-            dismissPreview()
-            return
-        }
-        displayPreview(url)
     }
 
     @discardableResult
@@ -218,9 +229,29 @@ final class OverlayController: NSObject {
         return NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main ?? NSScreen.screens.first
     }
 
-    private func displayPreview(_ url: URL) {
+    func showShareCard(for url: URL) -> OverlayCardModel? {
+        if let card, wantsPreview, !hiddenBySettings, !isPreviewTemporarilyHidden,
+           card.url == url || card.linkState.inProgress { return card }
+        // History can request a link even when automatic corner previews are disabled.
+        isPreviewTemporarilyHidden = false
+        lastURL = url
+        settings = OverlayPreferences(defaults)
+        displayPreview(url)
+        return card
+    }
+
+    func updateLink(_ state: CornerLinkState, for original: OverlayCardModel) {
+        guard let card, card === original else { return }
+        card.linkState = state
+        if !state.inProgress, queuedPreview?.explicitlyRequested == true {
+            dismissAndShowQueuedPreview()
+        } else { scheduleDismiss() }
+    }
+
+    private func displayPreview(_ url: URL, explicitlyRequested: Bool = false) {
         dismissPreview()
         guard let screen = targetScreen else { return }
+        showingRequestedPreview = explicitlyRequested
         wantsPreview = true
         hiddenBySettings = false
         previewScreen = screen
@@ -232,19 +263,20 @@ final class OverlayController: NSObject {
         preview = panel
         panel.onSwipeDismiss = { [weak self, weak panel] in
             guard let self, self.preview === panel else { return }
-            self.dismissPreview()
+            self.dismissAndShowQueuedPreview()
         }
         let model = OverlayCardModel(url: url,
             action: { [weak self] action in
                 guard let self else { return }
-                if action == "dismiss" { self.dismissPreview(); return }
-                if action == "open" { self.dismissPreview() }
+                if action == "dismiss" { self.dismissAndShowQueuedPreview(); return }
+                if action == "open" { self.dismissAndShowQueuedPreview() }
                 self.onAction(action, url)
             }, hover: { [weak self, weak panel] inside in
                 guard let self, self.preview === panel else { return }
                 self.hovering = inside
                 self.scheduleDismiss()
             })
+        card = model
         let host = NSHostingView(rootView: OverlayCard(model: model))
         host.sizingOptions = []
         panel.contentView = host
@@ -252,14 +284,34 @@ final class OverlayController: NSObject {
         positionPreview(on: screen)
         if canShowCard { panel.orderFrontRegardless() }
         scheduleDismiss()
+        refreshMedia(model)
+    }
+
+    func refreshMedia(_ model: OverlayCardModel) {
+        guard card === model else { return }
+        loadPreview?.cancel()
+        let url = model.url
+        let version = SharingFileVersion.read(url)
+        model.version = version
+        model.media = nil
         loadPreview = Task { [weak model] in
             let media = await OverlayMedia.read(url, limit: 960)
             guard !Task.isCancelled else { return }
-            model?.media = media
+            if version == SharingFileVersion.read(url) { model?.media = media }
+        }
+    }
+
+    private func dismissAndShowQueuedPreview() {
+        let next = queuedPreview
+        dismissPreview()
+        if let next, next.explicitlyRequested || settings.enabled {
+            present(next.url, explicitlyRequested: next.explicitlyRequested)
         }
     }
 
     private func dismissPreview() {
+        queuedPreview = nil
+        showingRequestedPreview = false
         wantsPreview = false
         hovering = false
         dismissTimer?.invalidate()
@@ -268,15 +320,16 @@ final class OverlayController: NSObject {
         loadPreview = nil
         preview?.orderOut(nil)
         preview = nil
+        card = nil
     }
 
     private func scheduleDismiss() {
         dismissTimer?.invalidate()
-        guard wantsPreview, !hovering, canShowCard else { return }
+        guard wantsPreview, !hovering, canShowCard, card?.linkState.inProgress != true else { return }
         let duration = settings.duration
         guard duration.isFinite, duration > 0 else { return }
         dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.dismissPreview() }
+            MainActor.assumeIsolated { self?.dismissAndShowQueuedPreview() }
         }
     }
 

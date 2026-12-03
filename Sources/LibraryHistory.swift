@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 struct LibraryHistoryView: View {
     @ObservedObject var library: CaptureLibrary
     let onOpen: (URL) -> Void
-    let onShare: (URL) -> Void
+    let onShare: (URL, SharingFileVersion?) -> Void
     let onPin: (URL) -> Void
     let onPreview: (URL) -> Void
     @State private var search = ""
@@ -87,7 +87,7 @@ struct LibraryHistoryView: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 212), spacing: 14)], spacing: 14) {
                         ForEach(shown) { entry in
-                            LibraryTile(entry: entry, open: { onOpen(entry.url) }, share: { onShare(entry.url) },
+                            LibraryTile(entry: entry, open: { onOpen(entry.url) }, share: { onShare(entry.url, $0) },
                                         pin: { onPin(entry.url) }, preview: { onPreview(entry.url) },
                                         trash: { selectedForTrash = entry })
                         }
@@ -122,7 +122,8 @@ struct LibraryHistoryView: View {
 private struct LibraryTile: View {
     let entry: LibraryEntry
     let open: () -> Void
-    let share: () -> Void
+    let share: (SharingFileVersion?) -> Void
+    @State private var version: SharingFileVersion?
     let pin: () -> Void
     let preview: () -> Void
     let trash: () -> Void
@@ -149,7 +150,8 @@ private struct LibraryTile: View {
         Button("Open", action: open)
         Button("Show Preview", action: preview)
         if entry.format == .screenshot { Button("Pin", action: pin) }
-        Button("Share…", action: share)
+        Button("Upload to Filebin & Copy Public Link") { share(version) }
+            .disabled(version == nil)
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.url]) }
         Divider()
         Button("Move to Trash…", role: .destructive, action: trash)
@@ -204,8 +206,11 @@ private struct LibraryTile: View {
         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.quaternary))
         .contextMenu { actions }
         .task(id: entry.modifiedAt) {
+            let selected = SharingFileVersion.read(entry.url)
+            version = selected
+            thumbnail = nil
             let image = await loadThumbnail()
-            if !Task.isCancelled { thumbnail = image }
+            if !Task.isCancelled, selected == SharingFileVersion.read(entry.url) { thumbnail = image }
         }
     }
 

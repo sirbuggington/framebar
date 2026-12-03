@@ -1,7 +1,13 @@
 import AVFoundation
 import CoreImage
+import VideoToolbox
 
 enum RecordingSDR {
+    static let colorSpace = CVImageBufferCreateColorSpaceFromAttachments([
+        kCVImageBufferColorPrimariesKey: kCVImageBufferColorPrimaries_ITU_R_709_2,
+        kCVImageBufferTransferFunctionKey: kCVImageBufferTransferFunction_ITU_R_709_2,
+        kCVImageBufferYCbCrMatrixKey: kCVImageBufferYCbCrMatrix_ITU_R_709_2
+    ] as CFDictionary)?.takeRetainedValue() ?? CGColorSpace(name: CGColorSpace.itur_709)!
     static let properties: [String: Any] = [
         AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
         AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
@@ -100,7 +106,7 @@ private final class RecordingFrames {
     private var current: CMSampleBuffer
     private var next: CMSampleBuffer?
 
-    init(_ asset: AVAsset) async throws {
+    init(_ asset: AVAsset, pixelFormat: OSType) async throws {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw RecordingFailure("A video track could not be opened.")
         }
@@ -114,7 +120,7 @@ private final class RecordingFrames {
         transform = RecordingGeometry.upright(natural: natural, preferred: preferred)
         reader = try AVAssetReader(asset: asset)
         output = AVAssetReaderTrackOutput(track: track, outputSettings:
-            [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+            [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat])
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw RecordingFailure("The recording could not be decoded.") }
         reader.add(output)
@@ -127,14 +133,14 @@ private final class RecordingFrames {
         next = output.copyNextSampleBuffer()
     }
 
-    func image(at time: CMTime) throws -> CIImage {
+    func frame(at time: CMTime) throws -> (image: CIImage, time: CMTime) {
         while let following = next, CMSampleBufferGetPresentationTimeStamp(following) <= time {
             current = following
             next = output.copyNextSampleBuffer()
         }
         if reader.status == .failed { throw reader.error ?? RecordingFailure("A frame could not be decoded.") }
         guard let buffer = CMSampleBufferGetImageBuffer(current) else { throw RecordingFailure("A video frame is missing.") }
-        return CIImage(cvPixelBuffer: buffer).transformed(by: transform)
+        return (CIImage(cvPixelBuffer: buffer).transformed(by: transform), CMSampleBufferGetPresentationTimeStamp(current))
     }
 
     deinit { if reader.status == .reading { reader.cancelReading() } }
@@ -252,11 +258,16 @@ struct RecordingClickOverlay {
 
 extension RecordingExport {
     static func rendered(screen url: URL, camera: RecordingCameraClip?, screenStart: TimeInterval,
-                         options: RecordingRenderOptions, destination: URL, progress: MovieProgress = .silent) async throws {
+                         options: RecordingRenderOptions, destination: URL, progress: MovieProgress = .silent,
+                         directCamera: Bool = true) async throws {
         let asset = try LocalMovieAsset.open(url)
-        let screen = try await RecordingFrames(asset)
+        // Camera source codecs and the final MP4 both use 4:2:0 video. Keep
+        // that representation between decoding, Core Image and encoding.
+        let fastCamera = camera != nil && directCamera
+        let format = fastCamera ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+        let screen = try await RecordingFrames(asset, pixelFormat: format)
         let cameraFrames: RecordingFrames?
-        if let camera { cameraFrames = try await RecordingFrames(LocalMovieAsset.open(camera.url)) }
+        if let camera { cameraFrames = try await RecordingFrames(LocalMovieAsset.open(camera.url), pixelFormat: format) }
         else { cameraFrames = nil }
         let canvas = CGRect(origin: .zero, size: screen.size)
         let mask = try cameraFrames.map { try RecordingInsetMask(canvas: canvas, camera: $0.size, options: options) }
@@ -274,10 +285,18 @@ extension RecordingExport {
             .appendingPathComponent("Video-" + UUID().uuidString + ".mp4")
         defer { if silent != destination { try? FileManager.default.removeItem(at: silent) } }
         let writer = try AVAssetWriter(outputURL: silent, fileType: .mp4)
-        let settings = try options.quality.writerSettings(for: writer, size: canvas.size, fps: options.fps)
+        var settings = try options.quality.writerSettings(for: writer, size: canvas.size, fps: options.fps)
+        if fastCamera, var compression = settings[AVVideoCompressionPropertiesKey] as? [String: Any] {
+            // Preserve the selected bitrate, format and resolution while the
+            // user waits for this second encode after stopping the recording.
+            compression[kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String] = true
+            var faster = settings
+            faster[AVVideoCompressionPropertiesKey] = compression
+            if writer.canApply(outputSettings: faster, forMediaType: .video) { settings = faster }
+        }
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         let adapter = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: format,
             kCVPixelBufferWidthKey as String: Int(canvas.width), kCVPixelBufferHeightKey as String: Int(canvas.height),
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]])
         guard writer.canAdd(input) else {
@@ -289,10 +308,12 @@ extension RecordingExport {
         writer.startSession(atSourceTime: .zero)
         guard let pool = adapter.pixelBufferPool else { throw RecordingFailure("The video encoder has no frame buffer.") }
         let context = CIContext(options: [.cacheIntermediates: false])
-        guard let space = CGColorSpace(name: CGColorSpace.itur_709) else { throw RecordingFailure("The SDR color space could not be opened.") }
+        let space = RecordingSDR.colorSpace
         let black = CIImage(color: .black).cropped(to: canvas)
         let count = Int(ceil(screenDuration * Double(options.fps)))
         let frames = progress.part(0...(audio.isEmpty ? 1 : 0.88), progress.title)
+        let hidesScreen = camera != nil && options.position == .fullFrame
+        var previous: (screen: CMTime?, camera: CMTime?, pixel: CVPixelBuffer)?
         await frames.report(0)
         for frame in 0..<count {
             try Task.checkCancellation()
@@ -306,22 +327,35 @@ extension RecordingExport {
             try autoreleasepool {
                 let pts = CMTime(value: Int64(frame), timescale: CMTimeScale(options.fps))
                 let t = pts.seconds
-                let hidesScreen = camera != nil && options.position == .fullFrame
                 let screenTime = timeline.range.start + pts
-                var image = hidesScreen || screenTime < screen.firstTime ? black : try screen.image(at: screenTime)
-                if !hidesScreen, let highlighted = highlights?.draw(over: image, at: t, canvas: canvas) { image = highlighted }
-                if let cameraFrames, let mask, t + lag >= 0, t + lag < cameraDuration {
+                let background = hidesScreen || screenTime < screen.firstTime ? nil : try screen.frame(at: screenTime)
+                var foreground: (image: CIImage, time: CMTime)?
+                if let cameraFrames, t + lag >= 0, t + lag < cameraDuration {
                     let cameraTime = cameraFrames.firstTime + CMTime(seconds: t + lag, preferredTimescale: 60_000)
-                    image = mask.draw(try cameraFrames.image(at: cameraTime), over: image)
+                    foreground = try cameraFrames.frame(at: cameraTime)
                 }
-                var pixel: CVPixelBuffer?
-                guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixel) == kCVReturnSuccess, let pixel else {
-                    throw RecordingFailure("The video encoder ran out of frame buffers.")
+                let pixel: CVPixelBuffer
+                if let previous, previous.screen == background?.time, previous.camera == foreground?.time {
+                    // A still desktop with a 30 fps camera often repeats the
+                    // entire image at 60 fps. Keep every requested timestamp.
+                    pixel = previous.pixel
+                } else {
+                    var image = background?.image ?? black
+                    if !hidesScreen, let highlighted = highlights?.draw(over: image, at: t, canvas: canvas) { image = highlighted }
+                    if let mask, let foreground { image = mask.draw(foreground.image, over: image) }
+                    var buffer: CVPixelBuffer?
+                    guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else {
+                        throw RecordingFailure("The video encoder ran out of frame buffers.")
+                    }
+                    pixel = buffer
+                    CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+                    CVBufferSetAttachment(pixel, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+                    CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+                    context.render(image, to: pixel, bounds: canvas, colorSpace: space)
+                    if camera != nil && highlights == nil {
+                        previous = (background?.time, foreground?.time, pixel)
+                    }
                 }
-                context.render(image, to: pixel, bounds: canvas, colorSpace: space)
-                CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-                CVBufferSetAttachment(pixel, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-                CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
                 guard adapter.append(pixel, withPresentationTime: pts) else {
                     throw writer.error ?? RecordingFailure("A video frame could not be written.")
                 }
