@@ -1,0 +1,320 @@
+import AppKit
+import AVFoundation
+import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct OverlayMedia {
+    let image: NSImage?
+    let pixels: CGSize
+    let detail: String
+    let movie: Bool
+
+    static func read(_ url: URL, limit: Int) async -> OverlayMedia {
+        let type = UTType(filenameExtension: url.pathExtension)
+        let isMovie = type?.conforms(to: .movie) == true
+        guard url.isFileURL else {
+            return OverlayMedia(image: nil, pixels: .zero, detail: "", movie: isMovie)
+        }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let bytes = ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+        if isMovie {
+            guard let asset = try? LocalMovieAsset.open(url) else {
+                return OverlayMedia(image: nil, pixels: .zero, detail: bytes, movie: true)
+            }
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: limit, height: limit)
+            let frame = try? await generator.image(at: .zero).image
+            let duration = (try? await asset.load(.duration))?.seconds
+            let time = duration.flatMap { seconds -> String? in
+                guard seconds >= 0, let whole = Int(exactly: seconds.rounded(.down)) else { return nil }
+                return "\(whole / 60):" + String(format: "%02d", whole % 60)
+            }
+            let pixels = frame.map { CGSize(width: $0.width, height: $0.height) } ?? .zero
+            return OverlayMedia(image: frame.map { NSImage(cgImage: $0, size: .zero) }, pixels: pixels,
+                                detail: [time, bytes].compactMap { $0 }.joined(separator: "  ·  "), movie: true)
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return OverlayMedia(image: nil, pixels: .zero, detail: bytes, movie: false)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: limit
+        ]
+        let frame = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        var width = (properties?[kCGImagePropertyPixelWidth] as? Int) ?? frame?.width ?? 0
+        var height = (properties?[kCGImagePropertyPixelHeight] as? Int) ?? frame?.height ?? 0
+        if let orientation = properties?[kCGImagePropertyOrientation] as? Int, (5...8).contains(orientation) {
+            swap(&width, &height)
+        }
+        let detail = width > 0 && height > 0 ? "\(width) × \(height)  ·  \(bytes)" : bytes
+        return OverlayMedia(image: frame.map { NSImage(cgImage: $0, size: .zero) },
+                            pixels: CGSize(width: width, height: height), detail: detail, movie: false)
+    }
+}
+
+private struct OverlayPreferences: Equatable {
+    let enabled: Bool
+    let duration: Double
+    let corner: String
+    let size: CGSize
+
+    init(_ defaults: UserDefaults) {
+        enabled = defaults.object(forKey: "overlayEnabled") == nil || defaults.bool(forKey: "overlayEnabled")
+        duration = defaults.object(forKey: "overlayDuration") == nil ? 8 : defaults.double(forKey: "overlayDuration")
+        corner = defaults.string(forKey: "overlayCorner") ?? "bottomRight"
+        switch defaults.string(forKey: "overlaySize") {
+        case "compact": size = CGSize(width: 224, height: 185)
+        case "large": size = CGSize(width: 344, height: 265)
+        default: size = CGSize(width: 282, height: 219)
+        }
+    }
+}
+
+@MainActor
+final class OverlayController: NSObject {
+    private let onAction: (String, URL) -> Void
+    private let defaults = UserDefaults.standard
+    private var lastURL: URL?
+    private var preview: NSPanel?
+    private var previewScreen: NSScreen?
+    private var loadPreview: Task<Void, Never>?
+    private var dismissTimer: Timer?
+    private var wantsPreview = false
+    private var hovering = false
+    private var settings = OverlayPreferences(.standard)
+    private var hiddenBySettings = false
+    private var captureDepth = 0
+    private var pins: [OverlayPinPanel] = []
+    private(set) var isPreviewTemporarilyHidden = false
+    var isPreviewVisible: Bool { preview?.isVisible == true }
+    private var canShowCard: Bool { captureDepth == 0 && !isPreviewTemporarilyHidden && !hiddenBySettings }
+    var canTogglePreviewVisibility: Bool {
+        captureDepth == 0 && (isPreviewVisible || isPreviewTemporarilyHidden)
+    }
+
+    init(onAction: @escaping (String, URL) -> Void) {
+        self.onAction = onAction
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    }
+
+    func present(_ url: URL) {
+        guard url.isFileURL else { return }
+        lastURL = url
+        defaults.set(url.path, forKey: "overlayLastPreviewPath")
+        settings = OverlayPreferences(defaults)
+        guard settings.enabled else {
+            dismissPreview()
+            return
+        }
+        displayPreview(url)
+    }
+
+    @discardableResult
+    func restore(fallback: URL? = nil) -> Bool {
+        let previous = defaults.string(forKey: "overlayLastPreviewPath").map { URL(fileURLWithPath: $0) }
+        for case let url? in [lastURL, previous, fallback] {
+            if restore(url) { return true }
+        }
+        return false
+    }
+
+    @discardableResult
+    func restore(_ url: URL) -> Bool {
+        guard url.isFileURL, (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
+        settings = OverlayPreferences(defaults)
+        lastURL = url
+        defaults.set(url.path, forKey: "overlayLastPreviewPath")
+        isPreviewTemporarilyHidden = false
+        displayPreview(url)
+        return wantsPreview
+    }
+
+    @discardableResult
+    func togglePreviewVisibility(fallback: URL? = nil) -> Bool {
+        guard canTogglePreviewVisibility else { return false }
+        if isPreviewTemporarilyHidden {
+            isPreviewTemporarilyHidden = false
+            if wantsPreview, let preview, let lastURL,
+               (try? lastURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                hiddenBySettings = false
+                hovering = false
+                preview.orderFrontRegardless()
+                scheduleDismiss()
+                return true
+            }
+            dismissPreview()
+            return restore(fallback: fallback)
+        } else {
+            isPreviewTemporarilyHidden = true
+            dismissTimer?.invalidate()
+            preview?.orderOut(nil)
+        }
+        return true
+    }
+
+    func preferencesChanged() {
+        let old = settings
+        settings = OverlayPreferences(defaults)
+        guard old != settings, let preview else { return }
+        if old.size != settings.size { preview.setContentSize(settings.size) }
+        if let screen = previewScreen, old.size != settings.size || old.corner != settings.corner {
+            positionPreview(on: screen)
+        }
+        if old.enabled != settings.enabled {
+            hiddenBySettings = !settings.enabled
+            hovering = false
+            if canShowCard { preview.orderFrontRegardless() } else { preview.orderOut(nil) }
+        }
+        if old.duration != settings.duration || old.enabled != settings.enabled { scheduleDismiss() }
+    }
+
+    func hide() {
+        captureDepth += 1
+        guard captureDepth == 1 else { return }
+        dismissTimer?.invalidate()
+        preview?.orderOut(nil)
+        pins.forEach { $0.orderOut(nil) }
+    }
+
+    func endCapture() {
+        guard captureDepth > 0 else { return }
+        captureDepth -= 1
+        guard captureDepth == 0 else { return }
+        pins.forEach { $0.orderFrontRegardless() }
+        if wantsPreview, canShowCard {
+            preview?.orderFrontRegardless()
+            hovering = false
+            scheduleDismiss()
+        }
+    }
+
+    func pin(_ url: URL) {
+        let screen = targetScreen
+        Task { [weak self] in
+            let media = await OverlayMedia.read(url, limit: 4096)
+            guard let self, let image = media.image, media.pixels.width > 0, media.pixels.height > 0,
+                  let target = screen ?? self.targetScreen else { return }
+            let panel = OverlayPinPanel(image: image, pixels: media.pixels, title: url.lastPathComponent,
+                                        screen: target, index: self.pins.count)
+            panel.onClose = { [weak self, weak panel] in self?.pins.removeAll { $0 === panel } }
+            self.pins.append(panel)
+            if self.captureDepth == 0 { panel.orderFrontRegardless() }
+        }
+    }
+
+    func unlockPins() {
+        for panel in pins { panel.setLocked(false) }
+    }
+
+    private var targetScreen: NSScreen? {
+        let point = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func displayPreview(_ url: URL) {
+        dismissPreview()
+        guard let screen = targetScreen else { return }
+        wantsPreview = true
+        hiddenBySettings = false
+        previewScreen = screen
+        let size = settings.size
+        let panel = OverlayPreviewPanel(contentRect: CGRect(origin: .zero, size: size),
+                                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.title = "Framebar capture preview"
+        panel.configureForOverlay()
+        preview = panel
+        panel.onSwipeDismiss = { [weak self, weak panel] in
+            guard let self, self.preview === panel else { return }
+            self.dismissPreview()
+        }
+        let model = OverlayCardModel(url: url,
+            action: { [weak self] action in
+                guard let self else { return }
+                if action == "dismiss" { self.dismissPreview(); return }
+                if action == "open" { self.dismissPreview() }
+                self.onAction(action, url)
+            }, hover: { [weak self, weak panel] inside in
+                guard let self, self.preview === panel else { return }
+                self.hovering = inside
+                self.scheduleDismiss()
+            })
+        let host = NSHostingView(rootView: OverlayCard(model: model))
+        host.sizingOptions = []
+        panel.contentView = host
+        panel.setContentSize(size)
+        positionPreview(on: screen)
+        if canShowCard { panel.orderFrontRegardless() }
+        scheduleDismiss()
+        loadPreview = Task { [weak model] in
+            let media = await OverlayMedia.read(url, limit: 960)
+            guard !Task.isCancelled else { return }
+            model?.media = media
+        }
+    }
+
+    private func dismissPreview() {
+        wantsPreview = false
+        hovering = false
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+        loadPreview?.cancel()
+        loadPreview = nil
+        preview?.orderOut(nil)
+        preview = nil
+    }
+
+    private func scheduleDismiss() {
+        dismissTimer?.invalidate()
+        guard wantsPreview, !hovering, canShowCard else { return }
+        let duration = settings.duration
+        guard duration.isFinite, duration > 0 else { return }
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismissPreview() }
+        }
+    }
+
+    private func positionPreview(on screen: NSScreen) {
+        guard let panel = preview else { return }
+        let rect = screen.visibleFrame
+        let corner = settings.corner
+        let left = corner == "bottomLeft" || corner == "topLeft"
+        let top = corner == "topLeft" || corner == "topRight"
+        panel.setFrameOrigin(CGPoint(x: left ? rect.minX + 16 : rect.maxX - panel.frame.width - 16,
+                                     y: top ? rect.maxY - panel.frame.height - 16 : rect.minY + 16))
+    }
+
+    @objc private func screensChanged() {
+        let screens = NSScreen.screens
+        guard let fallback = targetScreen else { return }
+        let active = screens.first { $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber ==
+            previewScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber } ?? fallback
+        previewScreen = active
+        positionPreview(on: active)
+        for pin in pins where !screens.contains(where: { $0.visibleFrame.intersects(pin.frame) }) {
+            pin.setFrameOrigin(CGPoint(x: fallback.visibleFrame.midX - pin.frame.width / 2,
+                                       y: fallback.visibleFrame.midY - pin.frame.height / 2))
+        }
+    }
+}
+
+extension NSPanel {
+    func configureForOverlay() {
+        isOpaque = false
+        backgroundColor = .clear
+        level = .floating
+        hasShadow = true
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        isExcludedFromWindowsMenu = true
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        sharingType = .none
+        animationBehavior = .utilityWindow
+    }
+}

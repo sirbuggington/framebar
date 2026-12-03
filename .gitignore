@@ -1,0 +1,7 @@
+/build/
+/dist/
+.DS_Store
+*.log
+*.framecursor.json
+.env
+.env.*
