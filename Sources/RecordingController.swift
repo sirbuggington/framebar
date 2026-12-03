@@ -5,6 +5,12 @@ import ScreenCaptureKit
 struct RecordingRecoveryError: LocalizedError {
     let folder: URL
     let reason: String
+    let blockedPermission: CapturePermission?
+    init(folder: URL, reason: String, cause: Error? = nil) {
+        self.folder = folder
+        self.reason = reason
+        blockedPermission = cause.flatMap { CapturePermission.blocked(by: $0) }
+    }
     var errorDescription: String? { reason }
     var recoverySuggestion: String? { "The private recovery folder is at " + folder.path }
 }
@@ -76,6 +82,22 @@ enum RecordingWriterState {
     }
 }
 
+// The recording delegate can receive its first frame before startCapture returns.
+// Both events must succeed before an optional camera session can open.
+struct RecordingStreamStartup {
+    var pending = true
+    var authorized = false
+
+    mutating func resolved(success: Bool) {
+        pending = false
+        authorized = success
+    }
+
+    func ready(writer: RecordingWriterState, stopping: Bool) -> Bool {
+        authorized && writer == .writing && !stopping
+    }
+}
+
 @MainActor
 final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDelegate {
     private enum Phase { case selecting, preparing, starting, recording, stopping, exporting, importing, discarding }
@@ -98,11 +120,15 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         var clicks: RecordingClicks?
         var startUptime = ProcessInfo.processInfo.systemUptime
         var stopRequested = false
+        var startup = RecordingStreamStartup()
+        var transportStopIssued = false
+        var cameraEdge: Int?
         var writer = RecordingWriterState.idle
         var discard = false
         var waitingForFile = false
         var announced = false
         var interruption: Error?
+        var permissionError: Error?
         var prepare: Task<Void, Never>?
         var finish: Task<Void, Never>?
         var timeout: Task<Void, Never>?
@@ -208,7 +234,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         case .window:
             target = .window(try await CaptureEngine.selectWindow())
         case .display:
-            let content = try await shareable()
+            let content = try await CaptureEngine.shareableContent()
             try requireActive(run)
             let names = content.displays.map { display in
                 let screen = NSScreen.screens.first {
@@ -247,11 +273,11 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         case let .display(chosen, area):
             // Resolve again after the controls appear so the filter always
             // excludes this app, even if no app window was visible previously.
-            var content = try await shareable()
+            var content = try await CaptureEngine.shareableContent()
             let pid = ProcessInfo.processInfo.processIdentifier
             if !content.applications.contains(where: { $0.processID == pid }) {
                 try await Task.sleep(for: .milliseconds(150))
-                content = try await shareable()
+                content = try await CaptureEngine.shareableContent()
             }
             try requireActive(run)
             let own = content.applications.filter { $0.processID == pid }
@@ -295,51 +321,94 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         run.output = output
         if run.options.camera {
             let sourceEdge = max(config.width, config.height)
-            let cameraEdge = run.options.cameraPosition == .fullFrame ? sourceEdge :
+            run.cameraEdge = run.options.cameraPosition == .fullFrame ? sourceEdge :
                 Int(ceil(CGFloat(sourceEdge) * run.options.cameraSize.widthFraction))
-            let camera = RecordingCamera(url: run.directory.appendingPathComponent("Camera.mov"), targetEdge: cameraEdge)
-            run.camera = camera
-            do { try await camera.start() }
-            catch { LocalDiagnostics.shared.record(.cameraCaptureFailed, error: error); throw error }
-            LocalDiagnostics.shared.record(.cameraStarted)
-            try requireActive(run)
         }
         run.phase = .starting
         run.startUptime = ProcessInfo.processInfo.systemUptime
         run.writer = .starting
         run.timeout = Task {
             do { try await Task.sleep(for: .seconds(20)) } catch { return }
-            if active === run && run.writer == .starting {
+            if active === run && run.phase == .starting {
                 stopStream(run)
             }
         }
         do {
             try await stream.startCapture()
         } catch {
+            run.startup.resolved(success: false)
             guard active === run else { return }
+            rememberFailure(error, in: run)
             if run.writer.rejectedStart() {
                 LocalDiagnostics.shared.record(.screenWriterFailed, error: error)
-                // The transport explicitly failed before any recording began.
-                // There may still be real camera or partial screen media.
-                finishFailedWriter(run, error: error)
-            } else if run.writer == .writing {
-                run.interruption = error
+            }
+            if run.writer.isTerminal {
+                finishClosedWriter(run)
+            } else {
                 stopStream(run)
+                stopTransport(run)
             }
             return
         }
+        run.startup.resolved(success: true)
         guard active === run else { try? await stream.stopCapture(); return }
-        if run.phase == .starting {
-            run.phase = .recording
-            if run.stopRequested { stopStream(run) }
+        if run.writer.isTerminal {
+            finishClosedWriter(run)
+            stopTransport(run)
         } else if run.phase == .stopping {
-            try? await stream.stopCapture()
+            stopTransport(run)
+        } else {
+            startRecordingIfReady(run)
         }
     }
 
-    private func shareable() async throws -> SCShareableContent {
-        try CaptureEngine.requireScreenAccess()
-        return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    static func recordingIssue(_ error: Error) -> Error {
+        let issue = error as NSError
+        guard issue.domain == SCStreamErrorDomain else { return error }
+        switch issue.code {
+        case SCStreamError.Code.failedToStartMicrophoneCapture.rawValue:
+            return RecordingFailure("The microphone could not start. Check your selected input in System Settings → Sound and Framebar’s Microphone access in Privacy & Security, or turn off Microphone in Recording Options.")
+        case SCStreamError.Code.failedToStartAudioCapture.rawValue:
+            return RecordingFailure("Computer audio could not start. Check Framebar’s Screen & System Audio Recording access in System Settings → Privacy & Security, or turn off System audio in Recording Options.")
+        default: return error
+        }
+    }
+
+    private func rememberFailure(_ error: Error, in run: Run) {
+        if let permission = CapturePermission.blocked(by: error) {
+            run.permissionError = error
+            if permission == .screen { CapturePermissions.shared.screenCaptureWasDenied() }
+        }
+        run.interruption = Self.recordingIssue(error)
+    }
+
+    private func startRecordingIfReady(_ run: Run) {
+        guard run.phase == .starting, run.startup.ready(writer: run.writer, stopping: run.stopRequested) else { return }
+        run.timeout?.cancel()
+        run.phase = .recording
+        run.announced = true
+        onState(true)
+        run.indicator?.running()
+        if run.options.smartZoom || run.options.clickStyle.rendered, let subject = run.subject {
+            run.clicks = RecordingClicks(subject: subject, start: run.startUptime)
+        }
+        if let edge = run.cameraEdge {
+            Task {
+                guard active === run, run.phase == .recording else { return }
+                let camera = RecordingCamera(url: run.directory.appendingPathComponent("Camera.mov"), targetEdge: edge)
+                run.camera = camera
+                do {
+                    try await camera.start()
+                    LocalDiagnostics.shared.record(.cameraStarted)
+                } catch {
+                    LocalDiagnostics.shared.record(.cameraCaptureFailed, error: error)
+                    if active === run && run.phase == .recording {
+                        rememberFailure(error, in: run)
+                        stopStream(run)
+                    }
+                }
+            }
+        }
     }
 
     private func stopIndicator(_ run: Run) {
@@ -351,6 +420,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
 
     private func stopCamera(_ run: Run) {
         if let camera = run.camera, run.cameraResult == nil {
+            camera.preventNewRecording()
             LocalDiagnostics.shared.record(.cameraFinishing)
             let requested = ProcessInfo.processInfo.systemUptime
             run.cameraResult = Task {
@@ -368,17 +438,25 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     }
 
     private func stopStream(_ run: Run) {
-        guard let stream = run.stream, run.phase != .stopping, run.phase != .exporting else { return }
+        guard run.phase == .starting || run.phase == .recording else { return }
         run.phase = .stopping
         run.stopRequested = true
         stopIndicator(run)
         stopCamera(run)
         waitForFile(run)
+        stopTransport(run)
+    }
+
+    private func stopTransport(_ run: Run) {
+        // Stopping before startCapture replies can reject the stop and detach a
+        // writer from a stream which macOS is still starting.
+        guard !run.startup.pending, !run.transportStopIssued, let stream = run.stream else { return }
+        run.transportStopIssued = true
         Task {
             do { try await stream.stopCapture() }
             catch {
                 guard active === run && run.phase == .stopping else { return }
-                run.interruption = error
+                if run.interruption == nil || CapturePermission.blocked(by: error) != nil { rememberFailure(error, in: run) }
                 // If the stream cannot stop normally, detach its file writer
                 // immediately and retry stopping the capture transport.
                 if let output = run.output { try? stream.removeRecordingOutput(output) }
@@ -391,7 +469,12 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         run.timeout?.cancel()
         run.timeout = Task {
             do { try await Task.sleep(for: .seconds(20)) } catch { return }
-            guard active === run, run.writer.awaitingWriter else { return }
+            guard active === run else { return }
+            if run.writer.isTerminal && run.startup.pending {
+                end(run, error: RecordingFailure("macOS did not confirm that screen recording started."), recover: true)
+                return
+            }
+            guard run.writer.awaitingWriter else { return }
             if run.discard {
                 // A deferred quit must receive an answer even if the OS writer
                 // never closes. Its files stay protected for recovery.
@@ -422,15 +505,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             LocalDiagnostics.shared.record(.screenWriterStarted)
             let start = RecordingClock.firstFrame(requestedAt: run.startUptime, callbackAt: timestamp, elapsed: elapsed)
             run.startUptime = start
-            guard !run.stopRequested, run.phase == .starting || run.phase == .recording else { return }
-            run.timeout?.cancel()
-            run.phase = .recording
-            run.announced = true
-            onState(true)
-            run.indicator?.running()
-            if run.options.smartZoom || run.options.clickStyle.rendered, let subject = run.subject {
-                run.clicks = RecordingClicks(subject: subject, start: start)
-            }
+            startRecordingIfReady(run)
         }
     }
 
@@ -438,7 +513,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         Task { @MainActor in
             guard let run = active, run.output === recordingOutput, run.writer.acknowledge(success: true) else { return }
             LocalDiagnostics.shared.record(.screenWriterFinished)
-            finish(run)
+            if !run.startup.pending { finishClosedWriter(run) }
         }
     }
 
@@ -446,29 +521,37 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         Task { @MainActor in
             guard let run = active, run.output === recordingOutput, run.writer.acknowledge(success: false) else { return }
             LocalDiagnostics.shared.record(.screenWriterFailed, error: error)
-            finishFailedWriter(run, error: error)
+            rememberFailure(error, in: run)
+            if !run.startup.pending { finishClosedWriter(run) }
         }
     }
 
-    private func finishFailedWriter(_ run: Run, error: Error) {
+    private func finishClosedWriter(_ run: Run) {
+        guard run.phase != .exporting, run.phase != .importing, run.phase != .discarding else { return }
+        guard run.writer.isTerminal else { return }
+        if run.writer.permitsImport && run.startup.authorized { finish(run); return }
         run.phase = .exporting
         run.timeout?.cancel()
         stopIndicator(run)
         stopCamera(run)
-        if let stream = run.stream { Task { try? await stream.stopCapture() } }
+        stopTransport(run)
         run.finish = Task {
             if let camera = run.cameraResult { _ = try? await camera.value }
             guard active === run else { return }
-            end(run, error: run.discard ? CancellationError() : error, recover: !run.discard)
+            end(run, error: run.discard ? CancellationError() : run.interruption, recover: !run.discard)
         }
     }
 
     nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
         Task { @MainActor in
-            guard let run = active, run.stream === stream, run.writer.awaitingWriter else { return }
+            guard let run = active, run.stream === stream else { return }
+            if !run.writer.awaitingWriter {
+                if CapturePermission.blocked(by: error) != nil { rememberFailure(error, in: run) }
+                return
+            }
             let e = error as NSError
             if e.domain == SCStreamErrorDomain && e.code == -3817 { run.stopRequested = true }
-            else { run.interruption = error }
+            else { rememberFailure(error, in: run) }
             run.phase = .stopping
             stopIndicator(run)
             stopCamera(run)
@@ -497,7 +580,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         run.timeout?.cancel()
         // The OS can finish a file because a source disappears or a disk fills.
         // Always stop the stream as well, even if the user never pressed Stop.
-        if let stream = run.stream { Task { try? await stream.stopCapture() } }
+        stopTransport(run)
         run.finish = Task {
             if run.discard {
                 if let camera = run.cameraResult { _ = try? await camera.value }
@@ -558,7 +641,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                 }
             }
             guard active === run else { return }
-            if run.options.camera && run.options.cameraPosition == .fullFrame && result == run.movie {
+            if result == run.movie && !Self.permitsScreenFallback(camera: run.options.camera, position: run.options.cameraPosition) {
                 end(run, error: run.discard ? CancellationError() :
                     RecordingFailure("The full-frame camera export is unavailable. The private sources remain available for recovery."),
                     recover: !run.discard)
@@ -619,12 +702,17 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         }
     }
 
+    static func permitsScreenFallback(camera: Bool, position: RecordingCameraPosition) -> Bool {
+        !camera || position != .fullFrame
+    }
+
     private func end(_ run: Run, file: URL? = nil, error: Error?, recover: Bool = false, cameraFailed: Bool = false) {
         guard active === run, run.phase != .discarding else { return }
+        let error = run.discard ? error : run.permissionError ?? error
         run.timeout?.cancel()
         run.clicks?.stop()
         if run.announced { run.announced = false; onState(false) }
-        if run.phase != .exporting && run.phase != .importing, let stream = run.stream { Task { try? await stream.stopCapture() } }
+        if run.phase != .exporting && run.phase != .importing { stopTransport(run) }
         run.camera?.abort()
         if run.discard && !run.writer.awaitingWriter {
             run.phase = .discarding
@@ -670,12 +758,13 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                 active = nil
                 if saved { run.indicator?.saved() }
                 else { run.indicator?.close() }
-                if keptCamera, let error {
+                let finalError = run.permissionError ?? error
+                if keptCamera, let error = finalError {
                     // A failed History import can leave the completed movie
                     // queued at this same temporary path for a separate retry.
                     let pendingExport = FileManager.default.fileExists(atPath: file.path)
                     onError(sourceRecoveryError(run, reason: error.localizedDescription, keepInPlace: pendingExport))
-                } else if let error { onError(error) }
+                } else if let error = finalError { onError(error) }
             }
             return
         }
@@ -703,11 +792,13 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     }
 
     private func sourceRecoveryError(_ run: Run, reason: String, keepInPlace: Bool = false) -> RecordingRecoveryError {
-        guard let camera = run.camera else { return RecordingRecoveryError(folder: run.directory, reason: reason) }
-        let closed = !run.writer.awaitingWriter && !camera.awaitsWriter
+        guard run.options.camera else {
+            return RecordingRecoveryError(folder: run.directory, reason: reason, cause: run.permissionError)
+        }
+        let closed = !run.writer.awaitingWriter && run.camera?.awaitsWriter != true
         let folder = CameraSourceRecovery.shared.retain(run.directory, writersClosed: closed, keepInPlace: keepInPlace)
         LocalDiagnostics.shared.record(.cameraSourcesRetained)
-        return RecordingRecoveryError(folder: folder, reason: reason)
+        return RecordingRecoveryError(folder: folder, reason: reason, cause: run.permissionError)
     }
 
     /// History imports the selected file and its click sidecar. If camera export

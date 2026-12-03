@@ -5,6 +5,7 @@ import Darwin
 final class LocalDiagnostics: @unchecked Sendable {
     enum Event: String {
         case appLaunched, appError, movieImportFailed, movieImported
+        case screenAccessCheckStarted, screenAccessCheckAllowed, screenAccessCheckDenied, screenAccessCheckUnconfirmed
         case cameraStarting, cameraStarted, cameraFinishing, cameraFinished, cameraCaptureFailed
         case cameraExporting, cameraExported, cameraExportRetry, cameraExportFailed, cameraSourcesRetained
         case screenWriterStarted, screenWriterFailed, screenWriterFinished

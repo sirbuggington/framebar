@@ -249,6 +249,13 @@ private final class ForegroundSession {
                 let pid = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
                 let id = (row[kCGWindowNumber as String] as? NSNumber)?.intValue
                 if pid == targetPID || (pid == selfPID && id.map(owned.contains) == true) { continue }
+                // WindowServer publishes the system pointer as a tiny, unshareable
+                // surface on Tahoe. It follows the physical cursor over the chart.
+                if row[kCGWindowOwnerName as String] as? String == "Window Server",
+                   (row[kCGWindowLayer as String] as? NSNumber)?.int32Value == CGWindowLevelForKey(.cursorWindow),
+                   (row[kCGWindowSharingState as String] as? NSNumber)?.intValue == 0,
+                   bounds.width <= 128, bounds.height <= 128, let pointer = CGEvent(source: nil)?.location,
+                   bounds.insetBy(dx: -2, dy: -2).contains(pointer) { continue }
                 let layer = (row[kCGWindowLayer as String] as? NSNumber)?.stringValue ?? "unknown"
                 return "Display \(displayID): a foreign surface at window level \(layer) overlaps the fixture. Its content was not inspected."
             }
@@ -353,6 +360,13 @@ private final class ForegroundSession {
             guard let w = focused(), title(w) == "Framebar Settings" else { return nil }; return w
         }
         ownedAXWindows.append(settings)
+        if let captureTab = find(settings, { named($0,"Capture") && text($0,kAXRoleAttribute) == kAXRadioButtonRole }),
+           (attr(captureTab,kAXValueAttribute) as? NSNumber)?.intValue == 0 {
+            try press(captureTab,in:settings)
+            let _: Bool = try await wait("the capture preferences to open", allowed: [targetPID]) {
+                (self.attr(captureTab,kAXValueAttribute) as? NSNumber)?.intValue == 1 ? true : nil
+            }
+        }
         let toggle = find(settings) { named($0,"Automatically copy screenshots") && text($0,kAXRoleAttribute) == kAXCheckBoxRole }
         let safe = toggle.flatMap { attr($0,kAXValueAttribute) as? NSNumber }?.intValue == 0
         let noDelay = find(settings) { node in

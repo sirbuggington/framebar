@@ -58,7 +58,7 @@ enum FramebarTests {
         }
         let checks: [(String, @MainActor () async throws -> Void)] = [
             ("device-local diagnostics", { try LocalDiagnosticsSelfTest.run() }),
-            ("permission setup and gated capture", { try await PermissionsSelfTest.run() }),
+            ("screen access and optional recording permissions", { try await PermissionsSelfTest.run() }),
             ("capture tools during recording", { try RecordingConcurrencySelfTest.run() }),
             ("private camera source recovery", { try CameraSourceRecoverySelfTest.run() }),
             ("Retina crop and keyboard selection", { try CaptureSelfTest.run() }),

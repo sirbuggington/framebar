@@ -48,7 +48,8 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
         navigation.page = .permissions
     }
 
-    func present(blockedBy permission: CapturePermission? = nil) {
+    func present(blockedBy permission: CapturePermission? = nil, recoveryFolder: URL? = nil) {
+        navigation.recoveryFolder = recoveryFolder
         if let permission { selectPermissions(blockedBy: permission) }
         else { navigation.blocked = nil }
         showWindow(nil)
@@ -72,6 +73,7 @@ private final class SettingsNavigation: ObservableObject {
     }
     @Published var page = Page.capture
     @Published var blocked: CapturePermission?
+    @Published var recoveryFolder: URL?
 }
 
 private struct FramebarSettings: View {
@@ -108,7 +110,8 @@ private struct FramebarSettings: View {
             case .capture: capturePage
             case .preview: previewPage
             case .shortcuts: ShortcutSettings(onChange: onChange)
-            case .permissions: PermissionsSettings(permissions: permissions, blocked: navigation.blocked)
+            case .permissions: PermissionsSettings(permissions: permissions, blocked: navigation.blocked,
+                                                  recoveryFolder: navigation.recoveryFolder)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

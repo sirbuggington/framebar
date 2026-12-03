@@ -101,6 +101,20 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
         return true
     }
 
+    // A stop can arrive while the camera queue is still configuring the device.
+    // Publish that intent immediately, ahead of the queued AVFoundation work.
+    func preventNewRecording() {
+        writerLock.lock()
+        abortRequested = true
+        writerLock.unlock()
+    }
+
+    private var canStart: Bool {
+        writerLock.lock()
+        defer { writerLock.unlock() }
+        return !abortRequested
+    }
+
     init(url: URL, targetEdge: Int) {
         self.url = url
         self.targetEdge = targetEdge
@@ -114,8 +128,10 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
     }
 
     func start() async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
+                guard self.result == nil, self.canStart else { continuation.resume(throwing: CancellationError()); return }
+                self.startReply = continuation
                 do {
                     guard !self.stopping, !self.session.isRunning else { throw CancellationError() }
                     guard let device = AVCaptureDevice.default(for: .video) else {
@@ -150,10 +166,10 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
                     self.session.addConnection(connection)
                     self.session.commitConfiguration()
                     guard connection.isEnabled else { throw CameraFailure.connectionRejected }
+                    guard self.canStart else { throw CancellationError() }
                     self.session.startRunning()
                     guard self.session.isRunning else { throw CameraFailure.sessionStart }
                     guard self.claimWriter() else { self.session.stopRunning(); throw CancellationError() }
-                    self.startReply = continuation
                     self.requestedAt = ProcessInfo.processInfo.systemUptime
                     self.output.startRecording(to: self.url, recordingDelegate: self)
                     self.queue.asyncAfter(deadline: .now() + 10) {
@@ -161,7 +177,7 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
                         self.complete(.failure(CameraFailure.startTimeout))
                     }
                 } catch {
-                    continuation.resume(throwing: error)
+                    self.complete(.failure(error))
                 }
             }
         }
@@ -173,6 +189,10 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
                 if let result = self.result { continuation.resume(with: result.map { $0.atRequestedStop(requested) }); return }
                 self.stopReply = continuation
                 self.stopping = true
+                if self.startReply == nil && self.began == nil {
+                    self.complete(.failure(CameraFailure.noSamples))
+                    return
+                }
                 if self.output.isRecording { self.output.stopRecording() }
                 self.queue.asyncAfter(deadline: .now() + 12) {
                     guard self.stopReply != nil else { return }
@@ -183,9 +203,7 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
     }
 
     func abort() {
-        writerLock.lock()
-        abortRequested = true
-        writerLock.unlock()
+        preventNewRecording()
         queue.async {
             self.stopping = true
             self.complete(.failure(CancellationError()))
@@ -197,10 +215,14 @@ final class RecordingCamera: NSObject, AVCaptureFileOutputRecordingDelegate, @un
         let timestamp = ProcessInfo.processInfo.systemUptime
         let elapsed = output.recordedDuration
         queue.async {
-            guard self.result == nil else { return }
+            guard self.result == nil else {
+                if self.output.isRecording { self.output.stopRecording() }
+                return
+            }
             self.began = RecordingClock.firstFrame(requestedAt: self.requestedAt, callbackAt: timestamp, elapsed: elapsed)
             self.startReply?.resume()
             self.startReply = nil
+            if self.stopping && self.output.isRecording { self.output.stopRecording() }
         }
     }
 

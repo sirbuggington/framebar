@@ -3,6 +3,7 @@ import SwiftUI
 struct PermissionsSettings: View {
     @ObservedObject var permissions: CapturePermissions
     let blocked: CapturePermission?
+    let recoveryFolder: URL?
 
     var body: some View {
         Form {
@@ -11,9 +12,15 @@ struct PermissionsSettings: View {
                     if permissions.statuses[blocked] == .allowed {
                         Text("Start your capture again when you’re ready. Allow access if macOS asks to renew it.")
                     } else if blocked == .screen {
-                        Text("Allow Framebar to capture your screen, then start your capture again.")
+                        Text("Check screen access, then start your capture again when it’s allowed.")
                     } else {
                         Text("Allow " + blocked.title + " or turn it off in Recording Options, then start your recording again.")
+                    }
+                    if let recoveryFolder {
+                        Text("Framebar kept the partial recording files on this Mac.")
+                        Button("Show Recovery Folder…") {
+                            NSWorkspace.shared.activateFileViewerSelecting([recoveryFolder])
+                        }
                     }
                 }
             }
@@ -34,13 +41,39 @@ struct PermissionsSettings: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         if let status = permissions.statuses[permission] {
-                            let action = permissions.action(for: permission, status: status)
-                            let title = action == .request ? "Request Access" : "Open System Settings…"
-                            Button(permissions.requesting == permission ? "Requesting…" : title) {
-                                Task { await permissions.perform(action, for: permission) }
+                            HStack {
+                                if permission == .screen {
+                                    Button(permissions.checkingScreen ? "Cancel Check" : "Check Access") {
+                                        if permissions.checkingScreen { permissions.cancelScreenCheck() }
+                                        else { Task { await permissions.verifyScreenAccess() } }
+                                    }
+                                    .accessibilityLabel(permissions.checkingScreen ? "Cancel screen access check" : "Check screen access")
+                                } else if permissions.action(for: permission, status: status) == .request {
+                                    Button(permissions.requestingInput == permission ? "Requesting…" : "Request Access") {
+                                        Task { await permissions.perform(.request, for: permission) }
+                                    }
+                                    .disabled(permissions.requestingInput != nil)
+                                    .accessibilityLabel("Request Access for " + permission.title)
+                                }
+                                Button("Open System Settings…") {
+                                    Task { await permissions.perform(.settings, for: permission) }
+                                }
+                                .accessibilityLabel("Open System Settings for " + permission.title)
                             }
-                            .disabled(permissions.requesting != nil)
-                            .accessibilityLabel(title + " for " + permission.title)
+                            if permission == .screen && permissions.checkingScreen {
+                                Text("Waiting for macOS. If no prompt appears, open System Settings. You can cancel this check and reopen Framebar if it stays here.")
+                                    .font(.callout)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if permission == .screen && status == .denied {
+                                Text("Turn on Framebar in System Settings. If it’s already on, quit and reopen this copy, then check again. If macOS still denies access, remove only Framebar from the list and use + to add the copy shown below.")
+                                    .font(.callout)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(Bundle.main.bundleURL.path)
+                                    .font(.caption)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             if status == .restricted {
                                 Text("Access is limited by this Mac’s restrictions.").font(.caption)
                             }
@@ -50,10 +83,8 @@ struct PermissionsSettings: View {
                 }
             }
             Section {
-                Text("In System Settings → Privacy & Security, turn on Framebar in the matching list. If it’s missing from Screen & System Audio Recording, use the + button to add it.")
-                Text("If macOS asks, finish any recording, then quit and reopen Framebar. macOS may ask again after a local rebuild or when screen access needs renewal.")
+                Text("You can start a capture at any time. Check Access tests your screen permission without taking a screenshot or recording.")
                 if let message = permissions.settingsError { Text(message).foregroundStyle(.red) }
-                Button("Refresh Status") { permissions.refresh() }
             }
             .font(.callout)
         }

@@ -4,7 +4,7 @@ Framebar is a native Mac menu-bar app for screenshots, screen recording, and ann
 
 ## First capture
 
-1. Open Framebar. Click **Area** on the floating bar. If screen access is missing, Framebar opens **Settings → Permissions**. Click **Request Access** or **Open System Settings** under **Screen & System Audio Recording** and allow Framebar. If macOS asks, quit and reopen Framebar. Click **Area** again when you’re ready.
+1. Open Framebar and click **Area** on the floating bar. Allow screen recording if macOS asks. If macOS declines the capture, Framebar opens **Settings → Permissions**, where you can check screen access and open the matching privacy setting for this copy of Framebar. If macOS asks you to quit and reopen after approval, do that and try **Area** again.
 2. Drag around what you want to capture. The corner preview lets you copy, save, drag, share, or open the editor. The original stays in **Capture History**.
 3. Press **Control–Shift–2** to open the floating capture bar from another app. Choose **More** for scrolling capture, text recognition, a timer, or fixed dimensions. Click anywhere outside the bar or press Escape to dismiss it.
 
@@ -26,6 +26,8 @@ Click the menu-bar icon to show the capture bar, including while recording. You 
 ## Privacy and free sharing
 
 Captures and editable projects stay on this Mac unless you choose to export, drag, copy, or share them. The installed app runs in Apple’s App Sandbox. Open **Settings → Permissions** to check access or approve it ahead of time. Microphone and camera are optional and only used when enabled for a recording. Granting access in Settings starts no capture. Using the same signing identity for local builds helps macOS recognize updates. macOS can still ask you to renew access.
+
+If macOS shows Framebar enabled but **Check Access** says **Denied**, quit and reopen the installed copy. If the denial persists, remove only Framebar under **Privacy & Security → Screen & System Audio Recording**. If the remove button is disabled, run `tccutil reset ScreenCapture local.framebar.capture` in Terminal to clear only Framebar’s screen approval. Use the **+** button in that same list to add the copy you run from Applications, choose **Quit & Reopen**, then try **Check Access** again.
 
 Diagnostics are off by default. When enabled for a local installation, **Show Diagnostic Logs** in the menu-bar menu opens its private log folder. The two rotating files contain recording settings, processing stages, and error codes. Captured images, audio, video, click positions, file paths, and window titles are excluded. The logs stay on that Mac.
 

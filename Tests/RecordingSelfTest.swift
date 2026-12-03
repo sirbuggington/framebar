@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreImage
 import ImageIO
+import ScreenCaptureKit
 
 @MainActor
 enum RecordingSelfTest {
@@ -35,6 +36,7 @@ enum RecordingSelfTest {
         let folder = files.temporaryDirectory.appendingPathComponent("FramebarRecordingTest-" + UUID().uuidString)
         try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: folder) }
+        try await checkRecordingStartup(in: folder)
         try await checkCameraDiscard(in: folder)
         try checkCameraRecovery()
         let partial = folder.appendingPathComponent("Unfinished.mov")
@@ -134,6 +136,49 @@ enum RecordingSelfTest {
         }
         guard abs(playback - 3) <= 0.02 else { throw RecordingFailure("The GIF playback duration changed.") }
         guard try Data(contentsOf: bands) == original else { throw RecordingFailure("Export changed the source video.") }
+    }
+
+    private static func checkRecordingStartup(in folder: URL) async throws {
+        let denial = NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userDeclined.rawValue)
+        let deniedRecovery = RecordingRecoveryError(folder: folder, reason: "Recovered screen movie", cause: denial)
+        guard CapturePermission.blocked(by: deniedRecovery) == .screen, deniedRecovery.folder == folder else {
+            throw RecordingFailure("A screen denial hid the recovery folder or lost the path to Permissions.")
+        }
+        for (code, option) in [(SCStreamError.Code.failedToStartMicrophoneCapture, "Microphone"),
+                               (.failedToStartAudioCapture, "System audio")] {
+            let failure = NSError(domain: SCStreamErrorDomain, code: code.rawValue)
+            let recovery = RecordingRecoveryError(folder: folder, reason: "Recovered screen movie", cause: failure)
+            let guidance = RecordingController.recordingIssue(failure)
+            guard CapturePermission.blocked(by: recovery) == nil, CapturePermission.blocked(by: guidance) == nil,
+                  guidance.localizedDescription.contains("turn off " + option) else {
+                throw RecordingFailure("An unavailable audio input was reported as denied or had no recording guidance.")
+            }
+        }
+        var stream = RecordingStreamStartup()
+        guard !stream.ready(writer: .writing, stopping: false) else {
+            throw RecordingFailure("An early writer callback could activate the camera before screen authorization.")
+        }
+        stream.resolved(success: false)
+        guard !stream.ready(writer: .writing, stopping: false) else {
+            throw RecordingFailure("A refused screen recording could activate the camera.")
+        }
+        stream.resolved(success: true)
+        guard stream.ready(writer: .writing, stopping: false), !stream.ready(writer: .starting, stopping: false),
+              !stream.ready(writer: .writing, stopping: true) else {
+            throw RecordingFailure("A camera could start without a live writer or after a pending stop.")
+        }
+        let camera = RecordingCamera(url: folder.appendingPathComponent("Unused.mov"), targetEdge: 640)
+        camera.preventNewRecording()
+        do {
+            try await camera.start()
+            throw RecordingFailure("Camera startup continued after the recording stopped.")
+        } catch is CancellationError {}
+        guard !camera.awaitsWriter else { throw RecordingFailure("A canceled camera claimed a file writer.") }
+        guard !RecordingController.permitsScreenFallback(camera: true, position: .fullFrame),
+              RecordingController.permitsScreenFallback(camera: true, position: .bottomRight),
+              RecordingController.permitsScreenFallback(camera: false, position: .fullFrame) else {
+            throw RecordingFailure("A stopped full-frame camera recording could publish the private screen to History.")
+        }
     }
 
     private static func verify(_ image: CGImage, y: Double, red: Bool) throws {

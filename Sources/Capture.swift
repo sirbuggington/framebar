@@ -13,11 +13,10 @@ enum CaptureAreaPreset {
 }
 
 enum CaptureFailure: LocalizedError {
-    case permission, microphonePermission, missingDisplay, noPreviousArea, invalidArea, alreadySelecting, noWindows
+    case microphonePermission, missingDisplay, noPreviousArea, invalidArea, alreadySelecting, noWindows
 
     var errorDescription: String? {
         switch self {
-        case .permission: return "Allow Framebar to capture your screen in Settings → Permissions."
         case .microphonePermission: return "Allow Microphone in Settings → Permissions or turn it off in Recording Options."
         case .missingDisplay: return "The selected display is unavailable. Choose another screen or area."
         case .noPreviousArea: return "Capture an area first to use Last Area."
@@ -76,11 +75,12 @@ enum CaptureEngine {
     private static var activePicker: CapturePicker?
     private static let lastAreaKey = "capture.lastArea.v1"
 
-    static func capture(_ mode: StillMode, cursor: Bool, shadow: Bool) async throws -> NSImage {
+    static func capture(_ mode: StillMode, cursor: Bool, shadow: Bool,
+                        permissions: CapturePermissions? = nil) async throws -> NSImage {
         // Anchor a full-screen capture to the pointer at invocation, including
         // when the OS takes time to provide the shareable content list.
         let pointerScreen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
-        let content = try await shareableContent()
+        let content = try await shareableContent(using: permissions)
         switch mode {
         case .screen:
             guard let screen = pointerScreen ?? NSScreen.main,
@@ -131,7 +131,7 @@ enum CaptureEngine {
         return try await selectWindow(in: content)
     }
 
-    private static func selectWindow(in content: SCShareableContent) async throws -> SCWindow {
+    private static func selectWindow(in content: any CaptureSources) async throws -> SCWindow {
         let windows = orderedWindows(in: content)
         guard !windows.isEmpty else { throw CaptureFailure.noWindows }
         let choice = try await choose(.window(windows), content: content, cursor: false)
@@ -144,12 +144,11 @@ enum CaptureEngine {
         activePicker?.cancel()
     }
 
-    private static func shareableContent() async throws -> SCShareableContent {
+    static func shareableContent(using permissions: CapturePermissions? = nil) async throws -> any CaptureSources {
         // This method is reached only from an explicit capture or region action.
         let generation = cancellationGeneration
         try Task.checkCancellation()
-        try requireScreenAccess()
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await (permissions ?? .shared).shareableContent()
         try Task.checkCancellation()
         guard generation == cancellationGeneration else { throw CancellationError() }
         return content
@@ -159,11 +158,6 @@ enum CaptureEngine {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
     }
 
-    static func requireScreenAccess(using permissions: CapturePermissions? = nil) throws {
-        // A blocked capture ends here. Only a fresh capture action may use newly granted access.
-        try (permissions ?? .shared).requireScreenAccess()
-    }
-
     private static func stableID(_ display: SCDisplay) -> String {
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(display.displayID)?.takeRetainedValue() else {
             return String(display.displayID)
@@ -171,11 +165,11 @@ enum CaptureEngine {
         return CFUUIDCreateString(nil, uuid) as String
     }
 
-    private static func display(for screen: NSScreen, content: SCShareableContent) -> SCDisplay? {
+    private static func display(for screen: NSScreen, content: any CaptureSources) -> SCDisplay? {
         content.displays.first { $0.displayID == screenID(screen) }
     }
 
-    static func desktopIcons(in content: SCShareableContent, hidden: Bool) -> [SCWindow] {
+    static func desktopIcons(in content: any CaptureSources, hidden: Bool) -> [SCWindow] {
         guard hidden else { return [] }
         let iconLayer = Int(CGWindowLevelForKey(.desktopIconWindow))
         return content.windows.filter {
@@ -183,7 +177,7 @@ enum CaptureEngine {
         }
     }
 
-    private static func freeze(_ display: SCDisplay, screen: NSScreen, content: SCShareableContent,
+    private static func freeze(_ display: SCDisplay, screen: NSScreen, content: any CaptureSources,
                                cursor: Bool) async throws -> CaptureDisplayImage {
         let pid = ProcessInfo.processInfo.processIdentifier
         let ownApps = content.applications.filter { $0.processID == pid }
@@ -205,7 +199,7 @@ enum CaptureEngine {
         return CaptureDisplayImage(display: display, screen: screen, image: image)
     }
 
-    private static func choose(_ mode: CapturePickerMode, content: SCShareableContent,
+    private static func choose(_ mode: CapturePickerMode, content: any CaptureSources,
                                cursor: Bool) async throws -> CaptureChoice {
         guard !isSelecting else { throw CaptureFailure.alreadySelecting }
         isSelecting = true
@@ -230,7 +224,7 @@ enum CaptureEngine {
         }
     }
 
-    private static func orderedWindows(in content: SCShareableContent) -> [SCWindow] {
+    private static func orderedWindows(in content: any CaptureSources) -> [SCWindow] {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let eligible = content.windows.filter {
             $0.isOnScreen && $0.owningApplication != nil && $0.owningApplication?.processID != ownPID &&

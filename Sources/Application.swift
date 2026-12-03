@@ -119,6 +119,10 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !ProcessInfo.processInfo.arguments.contains("--background") { captureBar.present(toggle: false) }
         }
         else { pendingOpen.forEach(openDocument); pendingOpen.removeAll() }
+        // Run the same explicit check as Settings under this installed app's identity.
+        if LocalDiagnostics.shared.enabled && CommandLine.arguments.contains("--check-screen-access") {
+            Task { await CapturePermissions.shared.verifyScreenAccess() }
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -286,7 +290,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         studio?.present()
     }
 
-    private func showPreferences(blockedBy permission: CapturePermission? = nil) {
+    private func showPreferences(blockedBy permission: CapturePermission? = nil, recoveryFolder: URL? = nil) {
         captureBar.hideForFramebarWindow()
         if prefs == nil {
             prefs = PreferencesController { [weak self] in
@@ -298,7 +302,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.studio?.refresh(latest: self.library.latest, notice: nil)
             }
         }
-        prefs?.present(blockedBy: permission)
+        prefs?.present(blockedBy: permission, recoveryFolder: recoveryFolder)
     }
 
     private func applySelectionPreferences() {
@@ -720,7 +724,8 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func showError(_ error: Error) {
         LocalDiagnostics.shared.record(.appError, error: error)
         if let permission = CapturePermission.blocked(by: error) {
-            showPreferences(blockedBy: permission)
+            if permission == .screen { CapturePermissions.shared.screenCaptureWasDenied() }
+            showPreferences(blockedBy: permission, recoveryFolder: (error as? RecordingRecoveryError)?.folder)
             return
         }
         if let recoveryError = error as? RecordingRecoveryError {

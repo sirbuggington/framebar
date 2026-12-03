@@ -202,7 +202,7 @@ final class ScrollingController: NSObject {
     }
 
     private func record(_ selected: SCDisplay, area: CGRect, axis: ScrollAxis, id: UUID) async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await CaptureEngine.shareableContent()
         try Task.checkCancellation()
         guard let display = content.displays.first(where: { $0.displayID == selected.displayID }),
               display.frame.size == selected.frame.size,

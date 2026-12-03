@@ -15,16 +15,13 @@ enum UIProof {
         if let content = recordingOptions.makePanel().contentView {
             try await write(content, named: "recording-options", to: destination)
         }
-        let suite = "FramebarPermissionsUI-" + UUID().uuidString
-        guard let defaults = UserDefaults(suiteName: suite) else { throw CocoaError(.fileWriteUnknown) }
-        defer { defaults.removePersistentDomain(forName: suite) }
         let permissions = CapturePermissions(system: .init(status: {
             switch $0 {
             case .screen: return .allowed
             case .microphone: return .notRequested
             case .camera: return .denied
             }
-        }, request: { _ in false }, openSettings: { _ in false }), defaults: defaults)
+        }, screenContent: { throw CocoaError(.userCancelled) }, requestInput: { _ in false }, openSettings: { _ in false }))
         let preferences = PreferencesController(permissions: permissions, onChange: {})
         defer { preferences.close() }
         guard let preferencesWindow = preferences.window, let settingsView = preferencesWindow.contentView else {
