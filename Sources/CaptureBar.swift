@@ -192,6 +192,13 @@ private final class CaptureToolPanel: NSPanel {
             super.sendEvent(event); return
         }
         if event.keyCode == 53 { cancelOperation(nil); return }
+        if !event.modifierFlags.contains(.shift), let text = event.charactersIgnoringModifiers,
+           text.utf8.count == 1, let digit = Int(text), (1...5).contains(digit) {
+            if isVisible, !event.isARepeat, let button = buttons.first(where: { $0.tag == digit - 1 }), button.isEnabled {
+                button.performClick(nil)
+            }
+            return
+        }
         let controls = buttons.filter(\.isEnabled)
         guard !controls.isEmpty else { super.sendEvent(event); return }
         let index = controls.firstIndex { $0 === firstResponder } ?? 0
@@ -246,7 +253,10 @@ private final class CaptureBarButton: NSButton {
         caption.font = .systemFont(ofSize: 13)
         caption.textColor = NSColor.white.withAlphaComponent(0.85)
         caption.alignment = .center
-        for view in [icon, caption] as [NSView] {
+        let shortcut = NSTextField(labelWithString: String(index + 1))
+        shortcut.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        shortcut.textColor = .secondaryLabelColor
+        for view in [icon, caption, shortcut] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             view.setAccessibilityElement(false)
             addSubview(view)
@@ -254,7 +264,9 @@ private final class CaptureBarButton: NSButton {
         NSLayoutConstraint.activate([
             icon.centerXAnchor.constraint(equalTo: centerXAnchor), icon.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             icon.widthAnchor.constraint(equalToConstant: 25), icon.heightAnchor.constraint(equalToConstant: 22),
-            caption.centerXAnchor.constraint(equalTo: centerXAnchor), caption.topAnchor.constraint(equalTo: icon.bottomAnchor, constant: 3)
+            caption.centerXAnchor.constraint(equalTo: centerXAnchor), caption.topAnchor.constraint(equalTo: icon.bottomAnchor, constant: 3),
+            shortcut.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            shortcut.topAnchor.constraint(equalTo: topAnchor, constant: 3)
         ])
     }
 
@@ -266,8 +278,9 @@ private final class CaptureBarButton: NSButton {
         let label = title == "More" ? "More capture tools" : title
         setAccessibilityLabel(label)
         setAccessibilityRole(title == "More" ? .menuButton : .button)
-        setAccessibilityHelp(help)
-        toolTip = help ?? label
+        let hint = enabled ? [help, "Press \(tag + 1) for \(label)."].compactMap { $0 }.joined(separator: " ") : help
+        setAccessibilityHelp(hint)
+        toolTip = hint
         isEnabled = enabled
         alphaValue = enabled ? 1 : 0.55
     }
@@ -322,8 +335,8 @@ private struct CaptureBar: View {
     let perform: (String, CaptureBarButton) -> Void
     var body: some View {
         let recording = activities.recording.control
-        let modes = [("area", "Area", "viewfinder"), ("window", "Window", "macwindow"),
-                     ("screen", "Fullscreen", "display"), (recording.action ?? "", recording.title, recording.symbol),
+        let modes = [("screen", "Fullscreen", "display"), ("window", "Window", "macwindow"),
+                     ("area", "Area", "viewfinder"), (recording.action ?? "", recording.title, recording.symbol),
                      ("more", "More", "ellipsis")]
         HStack(spacing: 3) {
             ForEach(modes.indices, id: \.self) { index in

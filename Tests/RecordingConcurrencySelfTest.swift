@@ -23,7 +23,7 @@ enum RecordingConcurrencySelfTest {
         }
         var actions = [String]()
         let bar = CaptureBarController(activities: activities) { actions.append($0) }
-        guard let content = bar.window?.contentView, bar.window?.isVisible == false else {
+        guard let panel = bar.window, let content = panel.contentView, !panel.isVisible else {
             throw RecordingFailure("The recording controls could not be checked offscreen.")
         }
         content.layoutSubtreeIfNeeded()
@@ -38,6 +38,41 @@ enum RecordingConcurrencySelfTest {
             }
             button.performClick(nil)
             guard actions.last == id else { throw RecordingFailure("The recording capture bar invoked the wrong tool.") }
+        }
+        func press(_ text: String, code: UInt16, flags: NSEvent.ModifierFlags = [], repeated: Bool = false) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                               windowNumber: panel.windowNumber, context: nil, characters: text,
+                                               charactersIgnoringModifiers: text, isARepeat: repeated, keyCode: code)
+            else { throw RecordingFailure("Could not create a capture bar key event.") }
+            panel.sendEvent(event)
+        }
+        actions.removeAll()
+        try press("1", code: 18)
+        guard actions.isEmpty else { throw RecordingFailure("A hidden bar accepted a number shortcut.") }
+        // Exercise AppKit's panel dispatch without taking keyboard focus or opening a native menu.
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil) }
+        guard let more = controls.first(where: { $0.accessibilityLabel() == "More capture tools" }),
+              let stop = controls.first(where: { $0.accessibilityLabel() == "Stop" }) else {
+            throw RecordingFailure("Missing numbered capture bar buttons.")
+        }
+        let menuProbe = MenuProbe()
+        more.target = menuProbe
+        more.action = #selector(MenuProbe.choose(_:))
+        try press("1", code: 18)
+        try press("2", code: 19)
+        try press("3", code: 20)
+        try press("4", code: 21)
+        try press("5", code: 23)
+        try press("2", code: 84, flags: .numericPad)
+        try press("1", code: 18, repeated: true)
+        try press("3", code: 20, flags: .command)
+        stop.isEnabled = false
+        try press("4", code: 21)
+        guard actions == ["screen", "window", "area", "stop", "window"], menuProbe.timesChosen == 1 else {
+            throw RecordingFailure("A capture bar shortcut activated the wrong button or ran twice.")
         }
         guard activities.begin("scroll") else { throw RecordingFailure("Starting a concurrent scroll failed.") }
         activities.recordingStopped()
@@ -59,5 +94,10 @@ enum RecordingConcurrencySelfTest {
         guard activities.canOpenTools, activities.begin("area") else {
             throw RecordingFailure("Cancelling recording setup left the picker locked.")
         }
+    }
+
+    private final class MenuProbe: NSObject {
+        var timesChosen = 0
+        @objc func choose(_ sender: NSButton) { timesChosen += 1 }
     }
 }
