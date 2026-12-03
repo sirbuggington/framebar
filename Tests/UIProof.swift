@@ -31,6 +31,20 @@ enum UIProof {
         preferencesWindow.setContentSize(NSSize(width: 490, height: 430))
         preferences.selectPermissions()
         try await write(settingsView, named: "settings-permissions", to: destination)
+        preferences.selectSavedSettings()
+        try await write(settingsView, named: "settings-saved", to: destination)
+        let movie = destination.appendingPathComponent("Settings sample.mp4")
+        try await VideoEditorSelfTest.writeBands(to: movie)
+        defer { try? FileManager.default.removeItem(at: movie) }
+        let videoEditor = VideoEditorController(url: movie) { _, _ in false }
+        defer { videoEditor.close() }
+        if let editorWindow = videoEditor.window, let editorView = editorWindow.contentView {
+            editorWindow.setContentSize(NSSize(width: 760, height: 490))
+            for _ in 0..<80 where timeline(in: editorView)?.duration == 0 {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            try await write(editorView, named: "video-editor-settings", to: destination)
+        }
         for (style, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             studioWindow.appearance = NSAppearance(named: appearance)
             for (label, size) in [("default", NSSize(width: 574, height: 444)), ("small", NSSize(width: 500, height: 395))] {

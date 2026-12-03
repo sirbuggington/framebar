@@ -10,7 +10,7 @@ enum LocalMovieAsset {
     }
 }
 
-enum VideoCanvasAspect: String, CaseIterable {
+enum VideoCanvasAspect: String, CaseIterable, Codable {
     case original = "Original"
     case wide = "Landscape · 16:9"
     case square = "Square · 1:1"
@@ -26,7 +26,7 @@ enum VideoCanvasAspect: String, CaseIterable {
     }
 }
 
-enum VideoCanvasColor: String, CaseIterable {
+enum VideoCanvasColor: String, CaseIterable, Codable {
     case ink = "Ink", paper = "Paper", slate = "Slate", violet = "Violet", pine = "Pine"
     case dusk = "Dusk gradient", coast = "Coast gradient", custom = "Custom color"
 
@@ -53,7 +53,7 @@ enum VideoCanvasColor: String, CaseIterable {
     }
 }
 
-enum VideoFocusMode: String, CaseIterable {
+enum VideoFocusMode: String, CaseIterable, Codable {
     case off = "Off", entire = "Entire clip", timed = "Time range", smart = "Follow clicks"
 }
 

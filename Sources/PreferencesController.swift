@@ -48,6 +48,10 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
         navigation.page = .permissions
     }
 
+    #if FRAMEBAR_TESTING
+    func selectSavedSettings() { navigation.page = .saved }
+    #endif
+
     func present(blockedBy permission: CapturePermission? = nil, recoveryFolder: URL? = nil) {
         navigation.recoveryFolder = recoveryFolder
         if let permission { selectPermissions(blockedBy: permission) }
@@ -61,11 +65,12 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
 
 private final class SettingsNavigation: ObservableObject {
     enum Page: String, CaseIterable {
-        case capture = "Capture", preview = "Preview", shortcuts = "Shortcuts", permissions = "Permissions"
+        case capture = "Capture", preview = "Preview", saved = "Saved", shortcuts = "Shortcuts", permissions = "Permissions"
         var icon: String {
             switch self {
             case .capture: return "viewfinder"
             case .preview: return "rectangle.on.rectangle"
+            case .saved: return "bookmark"
             case .shortcuts: return "keyboard"
             case .permissions: return "hand.raised"
             }
@@ -94,6 +99,7 @@ private struct FramebarSettings: View {
     @AppStorage("overlayDuration") private var duration = 8.0
     @AppStorage("overlaySize") private var size = "standard"
 
+
     var body: some View {
         VStack(spacing: 0) {
             Picker("Settings category", selection: $navigation.page) {
@@ -109,6 +115,7 @@ private struct FramebarSettings: View {
             switch navigation.page {
             case .capture: capturePage
             case .preview: previewPage
+            case .saved: SavedSettingsPage()
             case .shortcuts: ShortcutSettings(onChange: onChange)
             case .permissions: PermissionsSettings(permissions: permissions, blocked: navigation.blocked,
                                                   recoveryFolder: navigation.recoveryFolder)
@@ -193,6 +200,47 @@ private struct FramebarSettings: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+struct SavedSettingsPage: View {
+    @AppStorage(RecordingChoices.defaultsKey) private var savedRecording: Data?
+    @AppStorage(SavedVideoSettings.defaultsKey) private var savedEditor: Data?
+
+    var body: some View {
+        Form {
+            Section("Saved settings") {
+                savedRow("Recording", data: $savedRecording) { data in
+                    guard let setup = try? JSONDecoder().decode(RecordingChoices.self, from: data) else { return nil }
+                    let inputs = [(setup.camera, "Camera"), (setup.microphone, "Microphone"), (setup.systemAudio, "System audio")]
+                    return ([setup.gif ? "GIF" : "MP4", "\(setup.fps) fps", "\(setup.longestEdge) px"] +
+                        inputs.compactMap { $0.0 ? $0.1 : nil }).joined(separator: " · ")
+                }
+                savedRow("Video Editor", data: $savedEditor) { data in
+                    guard let setup = try? JSONDecoder().decode(SavedVideoSettings.self, from: data) else { return nil }
+                    return [setup.gif ? "GIF" : "MP4", setup.aspect.rawValue, setup.background.rawValue,
+                            setup.focusMode == .off ? nil : setup.focusMode.rawValue].compactMap { $0 }.joined(separator: " · ")
+                }
+            }
+            Text("Choose “Save these settings” in either screen to replace its default. Reset restores the original settings the next time you open that screen.")
+                .foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+    }
+
+    private func savedRow(_ title: String, data: Binding<Data?>, summary: (Data) -> String?) -> some View {
+        LabeledContent {
+            Button("Reset") { data.wrappedValue = nil }
+                .disabled(data.wrappedValue == nil)
+                .accessibilityLabel("Reset saved settings for " + title)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                Text(data.wrappedValue.map { summary($0) ?? "Saved settings couldn’t be read" } ?? "Using original settings")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 

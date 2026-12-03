@@ -2,7 +2,7 @@ import AppKit
 import AVFoundation
 import VideoToolbox
 
-enum RecordingQuality: Int, CaseIterable {
+enum RecordingQuality: Int, CaseIterable, Codable {
     case automatic, balanced, compact, compatible
 
     var title: String {

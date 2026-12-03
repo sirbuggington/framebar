@@ -5,6 +5,7 @@ import AVKit
 @MainActor
 final class VideoEditorController: NSWindowController, NSWindowDelegate {
     private let url: URL
+    private let defaults: UserDefaults
     private let onExport: (URL, MovieProgress) async throws -> Bool
     private var source: VideoEditorSource?
     private var edit = VideoEditSettings()
@@ -18,7 +19,8 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
     private let outputFormat = NSPopUpButton()
     private let outputQuality = NSPopUpButton()
     private let mode = NSPopUpButton()
-    private let clickHint = NSTextField(wrappingLabelWithString: "This video has no saved clicks to follow. If it’s a copy, try the original in History. For a new MP4, turn on “Save click positions” and click inside the recorded area.")
+    private static let clickHelp = "This video has no saved clicks to follow. If it’s a copy, try the original in History. For a new MP4, turn on “Save click positions” and click inside the recorded area."
+    private let clickHint = NSTextField(wrappingLabelWithString: VideoEditorController.clickHelp)
     private let padding = NSSlider()
     private let shadow = NSSlider()
     private let motionBlur = NSSlider()
@@ -26,6 +28,8 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
     private let mute = NSButton(checkboxWithTitle: "Mute audio", target: nil, action: nil)
     private let play = NSButton()
     private let save = NSButton()
+    private let saveDefaults = SaveSettingsButton()
+    private var unavailableSavedFollowClicks = false
     private let cancel = NSButton()
     private let clockLabel = NSTextField(labelWithString: "0:00.0")
     private let trimLabel = NSTextField(labelWithString: "")
@@ -69,8 +73,9 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
     private var draft: Draft { Draft(settings: edit, start: trimStart, end: trimEnd) }
     private var hasUnsavedChanges: Bool { savedDraft.map { $0 != draft } ?? false }
 
-    init(url: URL, onExport: @escaping (URL, MovieProgress) async throws -> Bool) {
+    init(url: URL, defaults: UserDefaults = .standard, onExport: @escaping (URL, MovieProgress) async throws -> Bool) {
         self.url = url
+        self.defaults = defaults
         self.onExport = onExport
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 645),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -246,6 +251,7 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
             inspector.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -16)
         ])
         buildInspector()
+        inspector.isHidden = true
         let footer = NSStackView()
         column(footer, spacing: 6)
         status.font = .systemFont(ofSize: 11)
@@ -271,11 +277,18 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
         outputFormat.addItems(withTitles: ["MP4 video", "Animated GIF · 12 fps"])
         outputFormat.target = self
         outputFormat.action = #selector(updateAudioControl)
+        outputFormat.isEnabled = false
         outputFormat.setAccessibilityLabel("Export format")
         outputFormat.toolTip = "GIFs are silent and fit within 960 pixels on the longest edge."
         full(outputFormat, in: footer)
         RecordingQuality.configure(outputQuality)
+        outputQuality.isEnabled = false
         full(outputQuality, in: footer)
+        saveDefaults.target = self
+        saveDefaults.action = #selector(saveSettings)
+        saveDefaults.toolTip = "Use this style and export format for future videos. Each clip keeps its own timing."
+        saveDefaults.isEnabled = false
+        full(saveDefaults, in: footer)
         full(save, in: footer)
         full(cancel, in: footer)
         cancel.isHidden = true
@@ -376,10 +389,11 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
         timeline.duration = trimEnd
         edit.zoomIn = min(trimEnd * 0.25, (trimEnd - minimumZoomRange) / 2)
         edit.zoomOut = trimEnd - edit.zoomIn
-        savedDraft = draft
         let hasClicks = !source.clicks.isEmpty
         let followClicks = mode.item(withTitle: VideoFocusMode.smart.rawValue)
         followClicks?.isEnabled = hasClicks
+        if let saved = SavedVideoSettings.load(from: defaults) { restore(saved, hasClicks: hasClicks) }
+        savedDraft = draft
         followClicks?.toolTip = hasClicks ? nil : clickHint.stringValue
         clickHint.isHidden = hasClicks
         LocalDiagnostics.shared.record(hasClicks ? .editorHasClicks : .editorNoClicks)
@@ -388,8 +402,11 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
         refreshComposition()
         player.actionAtItemEnd = .pause
         play.isEnabled = true
+        inspector.isHidden = false
+        outputFormat.isEnabled = true
         updateAudioControl()
         save.isEnabled = true
+        saveDefaults.isEnabled = true
         status.stringValue = ""
         status.isHidden = true
         playbackObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
@@ -459,7 +476,59 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
         mute.state = (exportsGIF || edit.muted) ? .on : .off
         player.isMuted = exportsGIF || edit.muted
     }
-    @objc private func controlsChanged() {
+    private func restore(_ saved: SavedVideoSettings, hasClicks: Bool) {
+        aspect.selectItem(withTitle: saved.aspect.rawValue)
+        backdrop.selectItem(withTitle: saved.background.rawValue)
+        customColor.color = saved.color.nsColor
+        edit.customColor = customColor.color.cgColor
+        unavailableSavedFollowClicks = saved.focusMode == .smart && !hasClicks
+        let availableMode: VideoFocusMode = unavailableSavedFollowClicks ? .off : saved.focusMode
+        if unavailableSavedFollowClicks {
+            clickHint.stringValue = "Your saved Follow clicks setting needs recorded clicks. Zoom is off for this video."
+        }
+        mode.selectItem(withTitle: availableMode.rawValue)
+        padding.doubleValue = saved.padding * 100
+        shadow.doubleValue = saved.shadow * 100
+        motionBlur.doubleValue = saved.motionBlur * 100
+        zoom.doubleValue = saved.zoom
+        edit.focus = CGPoint(x: min(1, max(0, saved.focus.x)), y: min(1, max(0, saved.focus.y)))
+        focusPicker.focus = edit.focus
+        edit.muted = saved.muted
+        mute.state = saved.muted ? .on : .off
+        outputFormat.selectItem(at: saved.gif ? 1 : 0)
+        outputQuality.selectItem(at: saved.quality.rawValue)
+        readControls()
+    }
+
+    @objc private func saveSettings() {
+        guard source != nil, exportTask == nil else { return }
+        guard let color = NSColor(cgColor: edit.customColor)?.usingColorSpace(.sRGB) else {
+            saveDefaults.showResult(false)
+            return
+        }
+        let saved = SavedVideoSettings(aspect: edit.aspect, background: edit.background,
+            color: EditorInk(r: color.redComponent, g: color.greenComponent, b: color.blueComponent),
+            padding: edit.padding, shadow: edit.shadow, motionBlur: edit.motionBlur,
+            focusMode: unavailableSavedFollowClicks ? .smart : edit.focusMode,
+            zoom: edit.zoom, focus: edit.focus, muted: edit.muted, gif: exportsGIF,
+            quality: RecordingQuality(rawValue: outputQuality.indexOfSelectedItem) ?? .automatic)
+        saveDefaults.showResult(saved.save(to: defaults))
+    }
+
+    @objc private func controlsChanged(_ sender: NSControl) {
+        if sender === mode && unavailableSavedFollowClicks {
+            unavailableSavedFollowClicks = false
+            clickHint.stringValue = Self.clickHelp
+            mode.item(withTitle: VideoFocusMode.smart.rawValue)?.toolTip = Self.clickHelp
+        }
+        readControls()
+        updateAudioControl()
+        rangeIssue = nil
+        updateInspector()
+        refreshComposition()
+    }
+
+    private func readControls() {
         edit.aspect = VideoCanvasAspect.allCases[max(0, aspect.indexOfSelectedItem)]
         edit.background = VideoCanvasColor.allCases[max(0, backdrop.indexOfSelectedItem)]
         if edit.background == .custom, let color = customColor.color.usingColorSpace(.sRGB) {
@@ -471,10 +540,6 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
         edit.motionBlur = motionBlur.doubleValue / 100
         edit.zoom = CGFloat(zoom.doubleValue)
         if !exportsGIF { edit.muted = mute.state == .on }
-        updateAudioControl()
-        rangeIssue = nil
-        updateInspector()
-        refreshComposition()
     }
     private func refreshComposition() {
         window?.isDocumentEdited = hasUnsavedChanges
@@ -705,6 +770,7 @@ final class VideoEditorController: NSWindowController, NSWindowDelegate {
 
     private func setExporting(_ active: Bool) {
         save.isEnabled = !active
+        saveDefaults.isEnabled = !active
         outputFormat.isEnabled = !active
         outputQuality.isEnabled = !active && !exportsGIF
         cancel.isHidden = !active

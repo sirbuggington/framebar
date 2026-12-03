@@ -1,7 +1,7 @@
 import AppKit
 import ScreenCaptureKit
 
-enum RecordingCameraPosition: Int, CaseIterable {
+enum RecordingCameraPosition: Int, CaseIterable, Codable {
     case bottomRight, bottomLeft, topRight, topLeft, fullFrame
     var title: String {
         switch self {
@@ -14,7 +14,7 @@ enum RecordingCameraPosition: Int, CaseIterable {
     }
 }
 
-enum RecordingCameraSize: Int, CaseIterable {
+enum RecordingCameraSize: Int, CaseIterable, Codable {
     case small, medium, large
     var widthFraction: CGFloat {
         switch self {
@@ -25,12 +25,12 @@ enum RecordingCameraSize: Int, CaseIterable {
     }
 }
 
-enum RecordingCameraShape: Int { case rectangle, rounded, circle }
-enum RecordingClickStyle: Int {
+enum RecordingCameraShape: Int, Codable { case rectangle, rounded, circle }
+enum RecordingClickStyle: Int, Codable {
     case off, system, custom
     var rendered: Bool { self == .custom }
 }
-enum RecordingHighlightColor: String, CaseIterable {
+enum RecordingHighlightColor: String, CaseIterable, Codable {
     case blue = "Blue", amber = "Amber", red = "Red", green = "Green", purple = "Purple", white = "White", black = "Black"
     var color: CGColor {
         let rgb: (CGFloat, CGFloat, CGFloat)
@@ -46,17 +46,19 @@ enum RecordingHighlightColor: String, CaseIterable {
         return CGColor(srgbRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
     }
 }
-enum RecordingHighlightSize: Int { case small, medium, large }
-enum RecordingHighlightShape: Int { case outline, filled }
-struct RecordingHighlight {
+enum RecordingHighlightSize: Int, Codable { case small, medium, large }
+enum RecordingHighlightShape: Int, Codable { case outline, filled }
+struct RecordingHighlight: Codable {
     var color: RecordingHighlightColor = .blue
     var size: RecordingHighlightSize = .medium
     var shape: RecordingHighlightShape = .outline
     var animated = true
 }
 
-struct RecordingChoices {
-    enum Target: Int { case area, window, display }
+struct RecordingChoices: SavedScreenSettings {
+    static let defaultsKey = "savedRecordingSettings.v1"
+
+    enum Target: Int, Codable { case area, window, display }
     var target: Target
     var gif: Bool
     var fps: Int
@@ -83,6 +85,8 @@ struct RecordingFailure: LocalizedError {
 
 @MainActor
 final class RecordingOptions: NSObject, NSWindowDelegate {
+    private let defaults: UserDefaults
+    private let saveDefaults = SaveSettingsButton()
     private let source = NSPopUpButton()
     private let format = NSPopUpButton()
     private let rate = NSPopUpButton()
@@ -110,6 +114,11 @@ final class RecordingOptions: NSObject, NSWindowDelegate {
     private var advancedGrid: NSGridView?
     private var expanded = false
 
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        super.init()
+    }
+
     func choose() -> RecordingChoices? {
         let panel = makePanel()
         panel.center()
@@ -118,7 +127,11 @@ final class RecordingOptions: NSObject, NSWindowDelegate {
         let result = NSApp.runModal(for: panel)
         panel.orderOut(nil)
         guard result == .OK else { return nil }
-        return choices()
+        var recording = selections()
+        if recording.gif { recording.quality = .compatible }
+        if !clicks.isEnabled { recording.clickStyle = .off }
+        if !hideIcons.isEnabled { recording.hideDesktopIcons = false }
+        return recording
     }
 
     func makePanel() -> NSPanel {
@@ -196,12 +209,17 @@ final class RecordingOptions: NSObject, NSWindowDelegate {
             button.keyEquivalent = key
             button.sizeToFit()
         }
+        saveDefaults.target = self
+        saveDefaults.action = #selector(saveSettings)
+        saveDefaults.toolTip = "Use these choices the next time you open Recording."
+        saveDefaults.sizeToFit()
         panel.defaultButtonCell = continueButton.cell as? NSButtonCell
         panel.initialFirstResponder = source
-        for child in [main as NSView, advanced, extra, cancelButton, continueButton] {
+        for child in [main as NSView, advanced, extra, saveDefaults, cancelButton, continueButton] {
             panel.contentView?.addSubview(child)
         }
         formatChanged()
+        if let saved = RecordingChoices.load(from: defaults) { restore(saved) }
         cameraChanged()
         return panel
     }
@@ -217,26 +235,52 @@ final class RecordingOptions: NSObject, NSWindowDelegate {
         return grid
     }
 
-    private func choices() -> RecordingChoices {
+    @objc private func saveSettings() {
+        saveDefaults.showResult(selections().save(to: defaults))
+    }
+
+    private func restore(_ saved: RecordingChoices) {
+        source.selectItem(at: saved.target.rawValue)
+        sourceChanged()
+        format.selectItem(at: saved.gif ? 1 : 0)
+        formatChanged()
+        if let item = rate.menu?.item(withTag: saved.fps) { rate.select(item) }
+        if let item = size.menu?.item(withTag: saved.longestEdge) { size.select(item) }
+        quality.selectItem(at: saved.quality.rawValue)
+        cursor.state = saved.cursor ? .on : .off
+        clicks.selectItem(at: saved.clickStyle.rawValue)
+        highlightColor.selectItem(withTitle: saved.highlight.color.rawValue)
+        highlightSize.selectItem(at: saved.highlight.size.rawValue)
+        highlightShape.selectItem(at: saved.highlight.shape.rawValue)
+        animate.state = saved.highlight.animated ? .on : .off
+        system.state = system.isEnabled && saved.systemAudio ? .on : .off
+        mic.state = mic.isEnabled && saved.microphone ? .on : .off
+        camera.state = saved.camera ? .on : .off
+        cameraPosition.selectItem(at: saved.cameraPosition.rawValue)
+        cameraSize.selectItem(at: saved.cameraSize.rawValue)
+        cameraShape.selectItem(at: saved.cameraShape.rawValue)
+        smartZoom.state = saved.smartZoom ? .on : .off
+        hideIcons.state = saved.hideDesktopIcons ? .on : .off
+    }
+
+    private func selections() -> RecordingChoices {
         let gif = format.indexOfSelectedItem == 1
-        let fps = gif ? [6, 10, 15] : [15, 30, 60]
-        let edges = gif ? [480, 720, 960] : [1280, 1920, 3840]
         return RecordingChoices(target: .init(rawValue: source.indexOfSelectedItem) ?? .area,
-                                gif: gif, fps: fps[rate.indexOfSelectedItem],
-                                longestEdge: edges[size.indexOfSelectedItem],
-                                cursor: cursor.state == .on, clickStyle: clicks.isEnabled ? .init(rawValue: clicks.indexOfSelectedItem) ?? .off : .off,
+                                gif: gif, fps: rate.selectedTag(),
+                                longestEdge: size.selectedTag(),
+                                cursor: cursor.state == .on, clickStyle: .init(rawValue: clicks.indexOfSelectedItem) ?? .off,
                                 highlight: .init(color: RecordingHighlightColor.allCases[highlightColor.indexOfSelectedItem],
                                                  size: .init(rawValue: highlightSize.indexOfSelectedItem) ?? .medium,
                                                  shape: .init(rawValue: highlightShape.indexOfSelectedItem) ?? .outline,
                                                  animated: animate.state == .on),
-                                quality: gif ? .compatible : .init(rawValue: quality.indexOfSelectedItem) ?? .automatic,
+                                quality: .init(rawValue: quality.indexOfSelectedItem) ?? .automatic,
                                 systemAudio: !gif && system.state == .on,
                                 microphone: !gif && mic.state == .on, camera: camera.state == .on,
                                 cameraPosition: .init(rawValue: cameraPosition.indexOfSelectedItem) ?? .bottomRight,
                                 cameraSize: .init(rawValue: cameraSize.indexOfSelectedItem) ?? .medium,
                                 cameraShape: .init(rawValue: cameraShape.indexOfSelectedItem) ?? .rectangle,
                                 smartZoom: smartZoom.isEnabled && smartZoom.state == .on,
-                                hideDesktopIcons: hideIcons.isEnabled && hideIcons.state == .on)
+                                hideDesktopIcons: hideIcons.state == .on)
     }
 
     @objc private func cameraChanged() {
@@ -295,6 +339,7 @@ final class RecordingOptions: NSObject, NSWindowDelegate {
         let oldTop = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
         panel.setContentSize(.init(width: width, height: ceil(main.frame.maxY + inset)))
         if panel.isVisible { panel.setFrameTopLeftPoint(oldTop) }
+        saveDefaults.setFrameOrigin(NSPoint(x: inset, y: footerY))
         continueButton.setFrameOrigin(NSPoint(x: width - inset - continueButton.frame.width, y: footerY))
         cancelButton.setFrameOrigin(NSPoint(x: continueButton.frame.minX - 8 - cancelButton.frame.width, y: footerY))
         panel.recalculateKeyViewLoop()
@@ -313,10 +358,16 @@ final class RecordingOptions: NSObject, NSWindowDelegate {
     @objc private func formatChanged() {
         let gif = format.indexOfSelectedItem == 1
         rate.removeAllItems()
-        rate.addItems(withTitles: gif ? ["6 fps", "10 fps", "15 fps"] : ["15 fps", "30 fps", "60 fps"])
+        for fps in gif ? [6, 10, 15] : [15, 30, 60] {
+            rate.addItem(withTitle: "\(fps) fps")
+            rate.lastItem?.tag = fps
+        }
         rate.selectItem(at: 1)
         size.removeAllItems()
-        size.addItems(withTitles: gif ? ["480 px", "720 px", "960 px"] : ["1280 px", "1920 px", "3840 px"])
+        for edge in gif ? [480, 720, 960] : [1280, 1920, 3840] {
+            size.addItem(withTitle: "\(edge) px")
+            size.lastItem?.tag = edge
+        }
         size.selectItem(at: 1)
         system.isEnabled = !gif
         mic.isEnabled = !gif

@@ -23,6 +23,8 @@ Click the menu-bar icon to show the capture bar, including while recording. You 
 | Video editing | Trim, mute, add a background, set an aspect ratio, and add a manual or timed zoom. To use Follow clicks, turn on Save click positions before recording an MP4 and click inside the recorded area. Follow clicks keeps nearby controls steady, widens for quick jumps between targets, and eases back during pauses. Adjust motion blur, background and shadow, then export a new MP4 or GIF. |
 | History | Browse and filter saved captures. Retention defaults to 30 days and is adjustable. Moving a capture to the Trash includes its private click-position file. |
 
+In Recording or the Video Editor, choose **Save these settings** to make the current choices the default for that screen on this Mac. Open **Settings → Saved** to reset either one. Trim points and zoom timing belong to each video.
+
 ## Privacy and free sharing
 
 Captures and editable projects stay on this Mac unless you choose to export, drag, copy, or share them. The installed app runs in Apple’s App Sandbox. Open **Settings → Permissions** to check access or approve it ahead of time. Microphone and camera are optional and only used when enabled for a recording. Granting access in Settings starts no capture. Using the same signing identity for local builds helps macOS recognize updates. macOS can still ask you to renew access.

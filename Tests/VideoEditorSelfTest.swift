@@ -23,6 +23,9 @@ enum VideoEditorSelfTest {
         let original = try Data(contentsOf: input)
         let cursor = #"{"version":1,"clicks":[{"time":1,"x":0.1,"y":0.5},{"time":1.05,"x":0.2,"y":0.4},{"time":1.75,"x":0.9,"y":0.5},{"time":2,"x":1.2,"y":0.5}]}"#
         try Data(cursor.utf8).write(to: input.deletingPathExtension().appendingPathExtension("framecursor.json"))
+        let plain = folder.appendingPathComponent("Without clicks.mp4")
+        try FileManager.default.copyItem(at: input, to: plain)
+        try await SavedSettingsSelfTest.run(clickMovie: input, plainMovie: plain)
         let legacy = try await VideoEditorSource.load(input)
         guard legacy.clicks.count == 3 else { throw Failure("Reading an existing click file lost a distinct target or included an out-of-bounds click.") }
         try recordTestClicks(nextTo: input)
