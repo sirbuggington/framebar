@@ -4,6 +4,8 @@ import SwiftUI
 @MainActor
 final class CaptureBarController: NSWindowController, NSPopoverDelegate {
     private let appFocus = CaptureAppFocus()
+    var frontWindow: (() -> FrontWindowTarget?)?
+    private(set) var windowTarget: FrontWindowTarget?
     private let action: (String) -> Void
     private var sizing: NSPopover?
     private var menuOpen = false
@@ -30,6 +32,7 @@ final class CaptureBarController: NSWindowController, NSPopoverDelegate {
         panel.sharingType = .none
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.onHide = { [weak self] returnToPreviousApp in
+            self?.windowTarget = nil
             self?.stopOutsideClickMonitoring()
             self?.sizing?.close()
             if returnToPreviousApp { self?.appFocus.restore() }
@@ -54,6 +57,7 @@ final class CaptureBarController: NSWindowController, NSPopoverDelegate {
         guard let panel = window as? CaptureToolPanel,
               let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         if toggle && panel.isVisible { dismiss(); return }
+        if !panel.isVisible { windowTarget = frontWindow?() }
         let frame = screen.visibleFrame
         panel.setFrameOrigin(NSPoint(x: max(frame.minX, frame.midX - panel.frame.width / 2),
                                      y: frame.minY + min(frame.height * 0.12, 88)))

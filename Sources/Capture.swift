@@ -3,7 +3,55 @@ import ColorSync
 import ScreenCaptureKit
 
 enum StillMode {
-    case area, window, screen, lastArea
+    case area, window(FrontWindowTarget?), display(CGDirectDisplayID?), lastArea
+
+    @MainActor static var screen: Self {
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        return .display(screen.flatMap(CaptureEngine.screenID))
+    }
+}
+
+struct FrontWindowTarget {
+    let app: NSRunningApplication
+    let windowID: CGWindowID
+
+    static func snapshot(for app: NSRunningApplication?) -> Self? {
+        guard let app, !app.isTerminated,
+              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                     kCGNullWindowID) as? [[String: Any]],
+              let id = firstWindowID(for: app.processIdentifier, in: rows) else { return nil }
+        return Self(app: app, windowID: id)
+    }
+
+    static func firstWindowID(for pid: pid_t, in rows: [[String: Any]]) -> CGWindowID? {
+        // Core Graphics supplies front-to-back order, including floating documents and dialogs.
+        for row in rows {
+            guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  let layer = row[kCGWindowLayer as String] as? Int, isCaptureLayer(layer),
+                  let alpha = row[kCGWindowAlpha as String] as? Double, alpha > 0,
+                  let bounds = row[kCGWindowBounds as String] as? [String: CGFloat],
+                  let width = bounds["Width"], let height = bounds["Height"], width >= 2, height >= 2,
+                  let id = row[kCGWindowNumber as String] as? CGWindowID else { continue }
+            return id
+        }
+        return nil
+    }
+
+    private static func isCaptureLayer(_ layer: Int) -> Bool {
+        (0..<Int(CGWindowLevelForKey(.mainMenuWindow))).contains(layer)
+    }
+
+    func resolve(in content: any CaptureSources) -> SCWindow? {
+        // ScreenCaptureKit can still list a window just after it was hidden.
+        guard !app.isTerminated,
+              let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]],
+              let row = rows.first, row[kCGWindowIsOnscreen as String] as? Bool == true,
+              Self.firstWindowID(for: app.processIdentifier, in: [row]) == windowID else { return nil }
+        return content.windows.first {
+            $0.windowID == windowID && $0.owningApplication?.processID == app.processIdentifier &&
+            $0.isOnScreen && Self.isCaptureLayer($0.windowLayer)
+        }
+    }
 }
 
 enum CaptureAreaPreset {
@@ -13,7 +61,7 @@ enum CaptureAreaPreset {
 }
 
 enum CaptureFailure: LocalizedError {
-    case microphonePermission, missingDisplay, noPreviousArea, invalidArea, alreadySelecting, noWindows
+    case microphonePermission, missingDisplay, noPreviousArea, invalidArea, alreadySelecting, noWindows, missingFrontWindow
 
     var errorDescription: String? {
         switch self {
@@ -23,6 +71,7 @@ enum CaptureFailure: LocalizedError {
         case .invalidArea: return "This area no longer fits on the display. Choose a new area."
         case .alreadySelecting: return "Finish or cancel the current selection first."
         case .noWindows: return "There are no visible windows to capture."
+        case .missingFrontWindow: return "The last app’s front window is unavailable. Bring the window you want to the front and try Window again."
         }
     }
 }
@@ -77,14 +126,11 @@ enum CaptureEngine {
 
     static func capture(_ mode: StillMode, cursor: Bool, shadow: Bool,
                         permissions: CapturePermissions? = nil) async throws -> NSImage {
-        // Anchor a full-screen capture to the pointer at invocation, including
-        // when the OS takes time to provide the shareable content list.
-        let pointerScreen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
         let content = try await shareableContent(using: permissions)
         switch mode {
-        case .screen:
-            guard let screen = pointerScreen ?? NSScreen.main,
-                  let display = display(for: screen, content: content) else { throw CaptureFailure.missingDisplay }
+        case let .display(id):
+            guard let id, let screen = NSScreen.screens.first(where: { screenID($0) == id }),
+                  let display = content.displays.first(where: { $0.displayID == id }) else { throw CaptureFailure.missingDisplay }
             let frame = try await freeze(display, screen: screen, content: content, cursor: cursor)
             return FramebarImageInput.image(from: frame.image, logicalSize: frame.displayBounds.size)
         case .area:
@@ -105,8 +151,8 @@ enum CaptureEngine {
             }
             let frame = try await freeze(display, screen: screen, content: content, cursor: cursor)
             return try frame.cropped(NSRectFromString(string))
-        case .window:
-            let window = try await selectWindow(in: content)
+        case let .window(target):
+            guard let window = target?.resolve(in: content) else { throw CaptureFailure.missingFrontWindow }
             return try await captureWindow(window, cursor: cursor, shadow: shadow)
         }
     }
@@ -154,7 +200,7 @@ enum CaptureEngine {
         return content
     }
 
-    private static func screenID(_ screen: NSScreen) -> CGDirectDisplayID? {
+    fileprivate static func screenID(_ screen: NSScreen) -> CGDirectDisplayID? {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
     }
 

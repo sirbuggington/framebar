@@ -40,7 +40,7 @@ enum OwnWindowCaptureTest {
         panel.isOpaque = true
         panel.contentView = OwnCapturePattern(frame: CGRect(origin: .zero, size: size))
         defer { panel.close() }
-        let image = try await capture(panel, record: record)
+        let image = try await capture(panel, record: record, quickWindow: !record)
         try checkColorChart(image, size: size)
     }
 
@@ -69,7 +69,7 @@ enum OwnWindowCaptureTest {
 
     // Only the task process's window is selected. Foreign window geometry is
     // used solely to keep the temporary window behind the user's active app.
-    static func capture(_ panel: NSWindow, record: Bool = false) async throws -> CGImage {
+    static func capture(_ panel: NSWindow, record: Bool = false, quickWindow: Bool = false) async throws -> CGImage {
         if let fixture = panel as? NSPanel {
             fixture.hidesOnDeactivate = false
             fixture.isFloatingPanel = false
@@ -120,7 +120,27 @@ enum OwnWindowCaptureTest {
         }
         if record { return try await movieFrame(from: ownWindow) }
         let result: NSImage
-        do { result = try await CaptureEngine.captureWindow(ownWindow, cursor: false, shadow: false) }
+        do {
+            if quickWindow {
+                guard let target = FrontWindowTarget.snapshot(for: .current), target.windowID == id else {
+                    throw Failure(message: "Quick Window did not identify the generated chart.")
+                }
+                // Reuse a real source list to exercise a window that disappears after enumeration.
+                let sources = try await SCShareableContent.currentProcess
+                let permissions = CapturePermissions(system: .init(status: { _ in .allowed },
+                    screenContent: { sources },
+                    requestInput: { _ in false }, openSettings: { _ in false }))
+                result = try await CaptureEngine.capture(.window(target), cursor: false, shadow: false, permissions: permissions)
+                panel.animationBehavior = .none
+                panel.orderOut(nil)
+                do {
+                    _ = try await CaptureEngine.capture(.window(target), cursor: false, shadow: false, permissions: permissions)
+                    throw Failure(message: "Quick Window captured after its target disappeared.")
+                } catch CaptureFailure.missingFrontWindow {}
+            } else {
+                result = try await CaptureEngine.captureWindow(ownWindow, cursor: false, shadow: false)
+            }
+        }
         catch {
             let native = error as NSError
             throw Failure(message: "\(native.domain) \(native.code): \(native.localizedDescription)")

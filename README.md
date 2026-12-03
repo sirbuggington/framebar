@@ -8,7 +8,7 @@ Framebar is a native Mac menu-bar app for screenshots, screen recording, and ann
 2. Drag around what you want to capture. The corner preview lets you copy, save, drag, share, or open the editor. The original stays in **Capture History**.
 3. Press **Control–Shift–2** to open the floating capture bar from another app. Choose **More** for scrolling capture, text recognition, a timer, or fixed dimensions. Click anywhere outside the bar or press Escape to dismiss it.
 
-With the capture bar open, press **1** for Fullscreen, **2** for Window, **3** for Area, **4** for Record (or Stop while recording), and **5** for More.
+With the capture bar open, press **1** for Fullscreen, **2** for Window, **3** for Area, **4** for Record (or Stop while recording), and **5** for More. Fullscreen captures the display under your pointer. Window captures the front window of the app you were using before Framebar. Both work with a single click or number key.
 
 Click the menu-bar icon to show the capture bar, including while recording. You can take screenshots, grab text, or open other tools while the movie continues. Choose **Stop** on the bar to save the recording. Right-click the menu-bar icon for the full menu, including floating pins and recovery. Global shortcuts are configurable in Settings. Open File also works without permission to capture the screen.
 

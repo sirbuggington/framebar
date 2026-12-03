@@ -59,6 +59,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var studio: StudioController?
     private var prefs: PreferencesController?
     private let activities = CaptureActivities()
+    private var lastExternalApp: NSRunningApplication?
     private lazy var captureBar = CaptureBarController(activities: activities) { [weak self] in self?.perform($0) }
     private lazy var shortcuts = HotKeyController { [weak self] in self?.perform($0) }
     private lazy var overlay = OverlayController { [weak self] in self?.fileAction($0, $1) }
@@ -101,6 +102,9 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var ready = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated(_:)),
+                                                         name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        rememberExternalApp(NSWorkspace.shared.frontmostApplication)
         LocalDiagnostics.shared.record(.appLaunched)
         PreferencesController.registerDefaults()
         LinkSharingController.cleanUpStaleCaptures()
@@ -111,6 +115,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status.button?.action = #selector(statusClicked(_:))
         status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         captureBar.ignoredClickWindow = { [weak self] in self?.status?.button?.window }
+        captureBar.frontWindow = { [weak self] in self?.frontWindowTarget() }
         updateRecordingIndicator()
         setupMainMenu()
         _ = shortcuts
@@ -128,6 +133,19 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if ready && activities.canOpenTools { captureBar.present(toggle: false) }
         return true
+    }
+
+    @objc private func workspaceActivated(_ notification: Notification) {
+        rememberExternalApp(notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+    }
+
+    private func rememberExternalApp(_ app: NSRunningApplication?) {
+        if let app, app.processIdentifier != ProcessInfo.processInfo.processIdentifier { lastExternalApp = app }
+    }
+
+    private func frontWindowTarget() -> FrontWindowTarget? {
+        rememberExternalApp(NSWorkspace.shared.frontmostApplication)
+        return FrontWindowTarget.snapshot(for: lastExternalApp)
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -354,6 +372,15 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func beginActivity(_ id: String, delayOverride: Int? = nil) {
         guard !waitingForRecorderToQuit, activities.begin(id) else { NSSound.beep(); return }
+        // Pin the intended window or display before dismissing the bar changes focus.
+        let mode: StillMode
+        switch id {
+        case "window":
+            mode = .window(captureBar.window?.isVisible == true ? captureBar.windowTarget : frontWindowTarget())
+        case "screen": mode = .screen
+        case "lastArea": mode = .lastArea
+        default: mode = .area
+        }
         textFeedback?.cancel()
         setCaptureStatus("")
         applySelectionPreferences()
@@ -371,8 +398,6 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         captureOrigin = origin
         captureBar.dismiss()
         if id == "scroll" { scrolling.start(); return }
-        let modes: [String: StillMode] = ["area":.area,"window":.window,"screen":.screen,"lastArea":.lastArea,"ocrArea":.area]
-        guard let mode = modes[id] else { finishActivity(); return }
         let d = UserDefaults.standard
         let delay = id == "ocrArea" ? 0 : delayOverride ?? max(0,min(10,d.integer(forKey: "captureDelay")))
         captureTask = Task { @MainActor [weak self] in
@@ -383,7 +408,8 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     try await Task.sleep(nanoseconds: 1_000_000_000)
                 }
                 setCaptureStatus("")
-                try await Task.sleep(nanoseconds: 120_000_000)
+                if id != "screen" && id != "window" { try await Task.sleep(nanoseconds: 120_000_000) }
+                try Task.checkCancellation()
                 let image: NSImage
                 if id == "ocrArea" { image = try await CaptureEngine.captureTextRegion() }
                 else { image = try await CaptureEngine.capture(mode, cursor: d.bool(forKey: "captureCursor"),

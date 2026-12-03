@@ -125,7 +125,7 @@ private struct StudioMode: Identifiable {
     let hint: String
 
     static let modes = [
-        Self(id: "window", title: "Window", symbol: "macwindow", hint: "Choose a window to capture."),
+        Self(id: "window", title: "Window", symbol: "macwindow", hint: "Capture the front window of the last app you used."),
         Self(id: "screen", title: "Full screen", symbol: "display", hint: "Capture a whole display."),
         Self(id: "lastArea", title: "Last area", symbol: "viewfinder", hint: "Capture the previous selection again."),
         Self(id: "scroll", title: "Scrolling", symbol: "arrow.up.and.down.text.horizontal", hint: "Capture content as you scroll."),
