@@ -8,10 +8,11 @@ enum CaptureSelfTest {
     }
 
     static func run() throws {
-        func window(_ id: UInt32, owner: pid_t, layer: Int = 0, alpha: Double = 1, width: CGFloat = 200) -> [String: Any] {
+        func window(_ id: UInt32, owner: pid_t, layer: Int = 0, alpha: Double = 1, width: CGFloat = 200,
+                    height: CGFloat = 200) -> [String: Any] {
             [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: owner,
              kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha,
-             kCGWindowBounds as String: ["Width": width, "Height": CGFloat(200)]]
+             kCGWindowBounds as String: ["Width": width, "Height": height]]
         }
         let rows = [window(1, owner: 200), window(2, owner: 100, layer: Int(CGWindowLevelForKey(.popUpMenuWindow))), window(3, owner: 100, alpha: 0),
                     window(4, owner: 100, width: 1), window(5, owner: 100), window(6, owner: 100)]
@@ -19,6 +20,13 @@ enum CaptureSelfTest {
               FrontWindowTarget.firstWindowID(for: 300, in: rows) == nil,
               FrontWindowTarget.firstWindowID(for: 100, in: [window(7, owner: 100, layer: 3)] + rows) == 7 else {
             throw Failure(message: "Window capture must use the last app’s front visible document window.")
+        }
+        // A Split View divider (13 × 982 pt) or tooltip in front of the app’s window must not win,
+        // but a lone strip is still capturable.
+        let divider = window(8, owner: 100, width: 13, height: 982), tooltip = window(9, owner: 100, layer: 19, width: 142, height: 18)
+        guard FrontWindowTarget.firstWindowID(for: 100, in: [divider, tooltip] + rows) == 5,
+              FrontWindowTarget.firstWindowID(for: 100, in: [divider]) == 8 else {
+            throw Failure(message: "Window capture must skip Split View dividers and other thin strips.")
         }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue

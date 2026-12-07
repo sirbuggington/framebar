@@ -23,8 +23,13 @@ struct FrontWindowTarget {
         return Self(app: app, windowID: id)
     }
 
+    /// Narrower windows are strips the app draws around its real windows, such as the
+    /// Split View divider, a full-screen toolbar or a tooltip.
+    static let minimumWindowSide: CGFloat = 64
+
     static func firstWindowID(for pid: pid_t, in rows: [[String: Any]]) -> CGWindowID? {
         // Core Graphics supplies front-to-back order, including floating documents and dialogs.
+        var strip: CGWindowID?
         for row in rows {
             guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
                   let layer = row[kCGWindowLayer as String] as? Int, isCaptureLayer(layer),
@@ -32,9 +37,10 @@ struct FrontWindowTarget {
                   let bounds = row[kCGWindowBounds as String] as? [String: CGFloat],
                   let width = bounds["Width"], let height = bounds["Height"], width >= 2, height >= 2,
                   let id = row[kCGWindowNumber as String] as? CGWindowID else { continue }
-            return id
+            if min(width, height) >= minimumWindowSide { return id }
+            if strip == nil { strip = id }
         }
-        return nil
+        return strip
     }
 
     private static func isCaptureLayer(_ layer: Int) -> Bool {
