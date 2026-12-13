@@ -20,12 +20,68 @@ struct OverlayDismissSwipe {
     }
 }
 
+enum OverlayPreviewKey {
+    static func action(characters: String?, keyCode: UInt16, modifiers: NSEvent.ModifierFlags,
+                       offersStillActions: Bool) -> String? {
+        let mods = modifiers.intersection([.command, .control, .option, .shift])
+        if keyCode == 53 && mods.isEmpty { return "dismiss" }
+        if (keyCode == 36 || keyCode == 76 || keyCode == 49) && mods.isEmpty { return "open" }
+        let key = characters?.lowercased()
+        if mods == .command {
+            switch key {
+            case "c": return "copy"
+            case "s": return "save"
+            case "w": return "dismiss"
+            default: return nil
+            }
+        }
+        guard mods.isEmpty else { return nil }
+        switch key {
+        case "c": return "copy"
+        case "e": return "open"
+        case "s": return "save"
+        case "u": return "share"
+        case "p": return offersStillActions ? "pin" : nil
+        case "t": return offersStillActions ? "ocr" : nil
+        default: return nil
+        }
+    }
+}
+
 @MainActor
 final class OverlayPreviewPanel: NSPanel {
     var onSwipeDismiss: (() -> Void)?
+    var onKeyAction: ((String) -> Bool)?
+    var onFocusChange: ((Bool) -> Void)?
+    var offersStillActions = true
     private var swipe = OverlayDismissSwipe()
 
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func becomeKey() {
+        super.becomeKey()
+        onFocusChange?(true)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        onFocusChange?(false)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        _ = onKeyAction?("dismiss")
+    }
+
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, isVisible, !event.isARepeat,
+           let action = OverlayPreviewKey.action(characters: event.charactersIgnoringModifiers,
+                                                 keyCode: event.keyCode,
+                                                 modifiers: event.modifierFlags,
+                                                 offersStillActions: offersStillActions),
+           onKeyAction?(action) == true {
+            return
+        }
         // Scroll/swipe events are distinct from mouse-down drags that export
         // the file. Listening on this panel covers its buttons and thumbnail.
         if NSEvent.pressedMouseButtons == 0 {
@@ -50,10 +106,13 @@ final class OverlayPreviewPanel: NSPanel {
 final class OverlayCardModel: NSObject, ObservableObject {
     @Published var media: OverlayMedia?
     @Published var linkState = CornerLinkState.idle
+    @Published var isFocused = false
+    @Published var copied = false
     var version: SharingFileVersion?
     let url: URL
     let action: (String) -> Void
     private let hover: (Bool) -> Void
+    private var copiedReset: Task<Void, Never>?
     private var mouseInside = false
     private var fileDrag = false
     var movie: Bool { media?.movie ?? (UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true) }
@@ -78,6 +137,15 @@ final class OverlayCardModel: NSObject, ObservableObject {
     func setDragging(_ value: Bool) {
         fileDrag = value
         hover(mouseInside || fileDrag)
+    }
+
+    func markCopied() {
+        copied = true
+        copiedReset?.cancel()
+        copiedReset = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1400)) } catch { return }
+            self?.copied = false
+        }
     }
 
     func contextMenu() -> NSMenu {
@@ -153,7 +221,7 @@ struct OverlayCard: View {
                     .padding(.horizontal, 4).padding(.top, 3)
             }
             HStack(spacing: 2) {
-                actionButton("Copy", "square.on.square", "copy")
+                copyButton
                 linkAction
                 Spacer(minLength: 1)
                 Menu {
@@ -176,7 +244,12 @@ struct OverlayCard: View {
         .font(.system(size: 13))
         .padding(6)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.16)).allowsHitTesting(false) }
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(model.isFocused ? Color.accentColor.opacity(0.45) : .primary.opacity(0.16),
+                              lineWidth: model.isFocused ? 1.25 : 1)
+                .allowsHitTesting(false)
+        }
         .onHover { model.setHover($0) }
     }
 
@@ -215,6 +288,28 @@ struct OverlayCard: View {
             .accessibilityLabel("Upload to Filebin and copy public link")
             .help("Upload this capture to Filebin. Anyone with the link can view or delete it.")
         }
+    }
+
+    private var copyButton: some View {
+        Button { model.action("copy") } label: {
+            HStack(spacing: 5) {
+                Image(systemName: model.copied ? "checkmark" : "square.on.square")
+                    .foregroundStyle(model.copied ? Color.accentColor : Color.secondary)
+                Text(model.copied ? "Copied" : "Copy").fontWeight(.medium)
+                if model.isFocused && !model.copied {
+                    Text("C")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                }
+            }
+            .fixedSize().padding(.horizontal, 5).frame(height: 26)
+        }
+        .buttonStyle(OverlayActionStyle())
+        .help("Copy (C)")
+        .accessibilityLabel(model.copied ? "Copied" : "Copy")
     }
 
     private func actionButton(_ title: String, _ symbol: String, _ id: String) -> some View {

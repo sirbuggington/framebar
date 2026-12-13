@@ -192,10 +192,17 @@ enum LibrarySelfTest {
         do { _ = try await recovery.restoreMovie(retained, to: unavailable) }
         catch { /* An unwritable History must leave both files available for retry. */ }
         try check(recovery.hasClickData(retained) && pending().count == 1, "A failed History restore consumed the recording.")
-        let history = CaptureLibrary(storageDirectory: base.appendingPathComponent("RestoredHistory"), defaults: preferences)
+        let clearTrash = base.appendingPathComponent("ClearHistoryTrash")
+        try fm.createDirectory(at: clearTrash, withIntermediateDirectories: true)
+        let history = CaptureLibrary(storageDirectory: base.appendingPathComponent("RestoredHistory"), defaults: preferences,
+                                     moveToTrash: { item in
+                                         try fm.moveItem(at: item, to: clearTrash.appendingPathComponent(item.lastPathComponent))
+                                     })
         let restored = try await recovery.restoreMovie(retained, to: history)
         let restoredClicks = restored.deletingPathExtension().appendingPathExtension("framecursor.json")
         try check(try Data(contentsOf: restoredClicks) == cursor && pending().isEmpty, "Restoring to History lost click data.")
+        try history.clearHistory()
+        try check(history.entries.isEmpty && !fm.fileExists(atPath: restored.path), "Clear history did not move all captures to Trash.")
     }
 
     private static func checkProjectInputs(in base: URL, image: NSImage) throws {

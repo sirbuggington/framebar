@@ -13,6 +13,9 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
             "windowBackdropMode": "transparent", "windowBackdropColor": WindowBackdrop.defaultColor,
             "areaPreset": "free", "areaWidth": 1280, "areaHeight": 720,
             "autoCopy": false, "historyDays": 30,
+            CaptureSounds.enabledKey: true, CaptureSounds.shutterKey: CaptureShutterStyle.rangefinder.rawValue,
+            CaptureSounds.screenshotVolumeKey: CaptureSounds.defaultScreenshotVolume,
+            CaptureSounds.recordingVolumeKey: CaptureSounds.defaultRecordingVolume,
             "overlayEnabled": true, "overlayCorner": "bottomRight",
             "overlayDuration": 8.0, "overlaySize": "standard"
         ])
@@ -94,6 +97,10 @@ private struct FramebarSettings: View {
     @AppStorage("areaHeight") private var height = 720
     @AppStorage("autoCopy") private var copy = false
     @AppStorage("historyDays") private var historyDays = 30
+    @AppStorage(CaptureSounds.enabledKey) private var playSounds = true
+    @AppStorage(CaptureSounds.shutterKey) private var shutterSound = CaptureShutterStyle.rangefinder.rawValue
+    @AppStorage(CaptureSounds.screenshotVolumeKey) private var screenshotVolume = CaptureSounds.defaultScreenshotVolume
+    @AppStorage(CaptureSounds.recordingVolumeKey) private var recordingVolume = CaptureSounds.defaultRecordingVolume
     @AppStorage("overlayEnabled") private var overlayEnabled = true
     @AppStorage("overlayCorner") private var corner = "bottomRight"
     @AppStorage("overlayDuration") private var duration = 8.0
@@ -168,6 +175,89 @@ private struct FramebarSettings: View {
                     Text("30 days").tag(30)
                     Text("Forever").tag(0)
                 }
+            }
+            Section("Sound effects") {
+                Toggle("Play sound effects", isOn: saving($playSounds))
+                LabeledContent("Camera shutter") {
+                    HStack(spacing: 8) {
+                        Picker("Camera shutter", selection: Binding(
+                            get: { (CaptureShutterStyle(rawValue: shutterSound) ?? .rangefinder).rawValue },
+                            set: { value in
+                                shutterSound = value
+                                onChange()
+                                CaptureSounds.shared.play(.screenshot)
+                            }
+                        )) {
+                            ForEach(CaptureShutterStyle.allCases, id: \.rawValue) { style in
+                                Text(style.title).tag(style.rawValue)
+                            }
+                        }
+                        .labelsHidden()
+                        Button {
+                            CaptureSounds.shared.play(.screenshot)
+                        } label: {
+                            Image(systemName: "speaker.wave.2")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Preview camera shutter sound")
+                        .accessibilityLabel("Preview camera shutter sound")
+                    }
+                }
+                .disabled(!playSounds)
+                LabeledContent("Screenshot volume") {
+                    let clamped = min(1.0, max(0.05, screenshotVolume.isFinite ? screenshotVolume : CaptureSounds.defaultScreenshotVolume))
+                    HStack(spacing: 8) {
+                        Slider(value: Binding(
+                            get: { clamped },
+                            set: { value in
+                                screenshotVolume = value
+                                onChange()
+                            }
+                        ), in: 0.05...1.0) { editing in
+                            if !editing { CaptureSounds.shared.play(.screenshot) }
+                        }
+                        .frame(width: 145)
+                        .accessibilityLabel("Screenshot sound volume")
+                        Text("\(Int((clamped * 100).rounded()))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                }
+                .disabled(!playSounds)
+                LabeledContent("Recording tones") {
+                    HStack(spacing: 8) {
+                        Button("Start") { CaptureSounds.shared.play(.recordingStart) }
+                            .help("Preview recording start tone")
+                            .accessibilityLabel("Preview recording start tone")
+                        Button("Stop") { CaptureSounds.shared.play(.recordingStop) }
+                            .help("Preview recording stop tone")
+                            .accessibilityLabel("Preview recording stop tone")
+                    }
+                    .controlSize(.small)
+                }
+                .disabled(!playSounds)
+                LabeledContent("Recording volume") {
+                    let clamped = min(1.0, max(0.05, recordingVolume.isFinite ? recordingVolume : CaptureSounds.defaultRecordingVolume))
+                    HStack(spacing: 8) {
+                        Slider(value: Binding(
+                            get: { clamped },
+                            set: { value in
+                                recordingVolume = value
+                                onChange()
+                            }
+                        ), in: 0.05...1.0) { editing in
+                            if !editing { CaptureSounds.shared.play(.recordingStart) }
+                        }
+                        .frame(width: 145)
+                        .accessibilityLabel("Recording sound volume")
+                        Text("\(Int((clamped * 100).rounded()))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                }
+                .disabled(!playSounds)
             }
         }
         .formStyle(.grouped)

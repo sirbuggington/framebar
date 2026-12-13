@@ -309,6 +309,29 @@ final class CaptureLibrary: ObservableObject {
         entries.removeAll { $0.url == entry.url }
     }
 
+    func clearHistory() throws {
+        var current = try scan()
+        var removed = Set<URL>()
+        var failures: [String] = []
+        for entry in current {
+            do {
+                try trashFolder(for: entry)
+                removed.insert(entry.url)
+            } catch {
+                failures.append("Couldn’t move \(entry.url.lastPathComponent) to the Trash. \(error.localizedDescription)")
+            }
+        }
+        current.removeAll { removed.contains($0.url) }
+        entries = current
+        issue = failures.first.map { message in
+            guard failures.count > 1 else { return message }
+            return message + " \(failures.count) captures remain in history."
+        }
+        if let firstFailure = failures.first {
+            throw NSError(domain: "FramebarLibrary", code: 1, userInfo: [NSLocalizedDescriptionKey: issue ?? firstFailure])
+        }
+    }
+
     private func trashFolder(for entry: LibraryEntry) throws {
         let folder = entry.url.deletingLastPathComponent()
         let metadata = entry.url.deletingPathExtension().appendingPathExtension("framecursor.json")

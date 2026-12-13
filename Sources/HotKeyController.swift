@@ -59,6 +59,8 @@ struct FramebarKeyBinding: Equatable, Hashable {
             (kVK_F1, "F1"), (kVK_F2, "F2"), (kVK_F3, "F3"), (kVK_F4, "F4"),
             (kVK_F5, "F5"), (kVK_F6, "F6"), (kVK_F7, "F7"), (kVK_F8, "F8"),
             (kVK_F9, "F9"), (kVK_F10, "F10"), (kVK_F11, "F11"), (kVK_F12, "F12"),
+            (kVK_F13, "F13"), (kVK_F14, "F14"), (kVK_F15, "F15"), (kVK_F16, "F16"),
+            (kVK_F17, "F17"), (kVK_F18, "F18"), (kVK_F19, "F19"), (kVK_F20, "F20"),
             (kVK_Space, "Space")
         ]
         return entries.map { KeyChoice(code: UInt32($0.0), fallback: $0.1) }
@@ -67,7 +69,9 @@ struct FramebarKeyBinding: Equatable, Hashable {
     static let functionKeyCodes: Set<UInt32> = [
         UInt32(kVK_F1), UInt32(kVK_F2), UInt32(kVK_F3), UInt32(kVK_F4),
         UInt32(kVK_F5), UInt32(kVK_F6), UInt32(kVK_F7), UInt32(kVK_F8),
-        UInt32(kVK_F9), UInt32(kVK_F10), UInt32(kVK_F11), UInt32(kVK_F12)
+        UInt32(kVK_F9), UInt32(kVK_F10), UInt32(kVK_F11), UInt32(kVK_F12),
+        UInt32(kVK_F13), UInt32(kVK_F14), UInt32(kVK_F15), UInt32(kVK_F16),
+        UInt32(kVK_F17), UInt32(kVK_F18), UInt32(kVK_F19), UInt32(kVK_F20)
     ]
 
     var isValid: Bool {
@@ -77,7 +81,7 @@ struct FramebarKeyBinding: Equatable, Hashable {
     }
 
     static let modifierChoices: [ModifierChoice] = [
-        .init(mask: 0, symbols: "", name: "None (F1–F12)"),
+        .init(mask: 0, symbols: "", name: "None (F1–F20)"),
         .init(mask: UInt32(optionKey), symbols: "⌥", name: "Option"),
         .init(mask: UInt32(controlKey), symbols: "⌃", name: "Control"),
         .init(mask: UInt32(controlKey | shiftKey), symbols: "⌃⇧", name: "Control + Shift"),

@@ -62,6 +62,7 @@ enum FramebarTests {
             ("capture tools during recording", { try RecordingConcurrencySelfTest.run() }),
             ("private camera source recovery", { try CameraSourceRecoverySelfTest.run() }),
             ("Retina crop and keyboard selection", { try CaptureSelfTest.run() }),
+            ("capture and recording sound effects", { try await CaptureSoundsSelfTest.run() }),
             ("scroll stitching", { try ScrollStitchTests.run() }),
             ("image editing and flattened redaction", { try EditorSelfTest.run() }),
             ("link sharing and recovery", { try await LinkSharingSelfTest.run() }),
@@ -105,6 +106,18 @@ enum FramebarTests {
         }
         guard !bar.shouldDismissForLocalClick(in: nil) else {
             throw SmokeFailure(message: "Hidden capture bar reported it should dismiss on click.")
+        }
+        guard panel.level == .statusBar,
+              panel.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]),
+              !panel.collectionBehavior.contains(.stationary) else {
+            throw SmokeFailure(message: "Capture bar did not configure full-screen space overlay behavior.")
+        }
+        panel.collectionBehavior = []
+        panel.level = .normal
+        bar.refreshSpaceAttachment()
+        guard panel.level == .statusBar,
+              panel.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]) else {
+            throw SmokeFailure(message: "Capture bar did not refresh its space attachment before presenting.")
         }
         let pixelSize = CGSize(width: 64, height: 40)
         let surface = CGContext(data: nil, width: 64, height: 40, bitsPerComponent: 8, bytesPerRow: 256,
@@ -167,18 +180,41 @@ enum FramebarTests {
               let control = FramebarKeyBinding.modifierChoices.first(where: { $0.name == "Control" }),
               let space = FramebarKeyBinding.keyChoices.first(where: { $0.fallback == "Space" }),
               let f5 = FramebarKeyBinding.keyChoices.first(where: { $0.fallback == "F5" }),
+              let f19 = FramebarKeyBinding.keyChoices.first(where: { $0.fallback == "F19" }),
               let keyS = FramebarKeyBinding.keyChoices.first(where: { $0.fallback == "S" }) else {
             throw SmokeFailure(message: "Single-modifier, function-key, or Space shortcut choices are missing.")
         }
         let optionSpace = FramebarKeyBinding(key: space.code, modifiers: option.mask)
         let controlS = FramebarKeyBinding(key: keyS.code, modifiers: control.mask)
         let bareF5 = FramebarKeyBinding(key: f5.code, modifiers: none.mask)
+        let bareF19 = FramebarKeyBinding(key: f19.code, modifiers: none.mask)
         let bareS = FramebarKeyBinding(key: keyS.code, modifiers: none.mask)
         guard optionSpace.isValid, optionSpace.label == "⌥Space",
               controlS.isValid, controlS.label.hasPrefix("⌃"),
               bareF5.isValid, bareF5.label == "F5",
+              bareF19.isValid, bareF19.label == "F19",
               !bareS.isValid else {
             throw SmokeFailure(message: "Shortcut validation or label formatting failed.")
+        }
+        let barSize = CGSize(width: 362, height: 58)
+        let startSlices = MagneticSnapGenie.slices(barSize: barSize, progress: 0)
+        let endSlices = MagneticSnapGenie.slices(barSize: barSize, progress: 1)
+        guard startSlices.count == MagneticSnapGenie.sliceCount,
+              endSlices.count == MagneticSnapGenie.sliceCount,
+              let topStart = startSlices.first, let botStart = startSlices.last,
+              let topEnd = endSlices.first, let botEnd = endSlices.last,
+              botStart.frame.width < topStart.frame.width,
+              abs(topEnd.frame.width - barSize.width) < 0.5,
+              abs(botEnd.frame.width - barSize.width) < 0.5,
+              topStart.frame.minY > botStart.frame.minY,
+              botStart.frame.minY >= 0,
+              MagneticSnapGenie.progress(elapsed: 0, opening: true) == 0,
+              MagneticSnapGenie.progress(elapsed: MagneticSnapGenie.openDuration, opening: true) == 1,
+              MagneticSnapGenie.progress(elapsed: 0, opening: false) == 1,
+              MagneticSnapGenie.progress(elapsed: MagneticSnapGenie.closeDuration, opening: false) == 0,
+              MagneticSnapGenie.opacity(elapsed: MagneticSnapGenie.openDuration, opening: true) == 1,
+              MagneticSnapGenie.opacity(elapsed: MagneticSnapGenie.closeDuration, opening: false) == 0 else {
+            throw SmokeFailure(message: "Magnetic Snap genie animation geometry or easing failed.")
         }
     }
 

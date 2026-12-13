@@ -27,6 +27,23 @@ enum RecordingConcurrencySelfTest {
             throw RecordingFailure("The recording controls could not be checked offscreen.")
         }
         content.layoutSubtreeIfNeeded()
+        if #available(macOS 26.0, *) {
+            func glassViews(_ view: NSView) -> [NSGlassEffectView] {
+                ((view as? NSGlassEffectView).map { [$0] } ?? []) + view.subviews.flatMap(glassViews)
+            }
+            let glasses = glassViews(content)
+            guard panel.appearance == nil,
+                  let glass = glasses.first, glass.style == .clear, glass.tintColor == nil,
+                  let glassContent = glass.contentView else {
+                throw RecordingFailure("Capture bar must use untinted adaptive clear glass on macOS 26+.")
+            }
+            func buttonsInside(_ view: NSView) -> [NSButton] {
+                ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap(buttonsInside)
+            }
+            guard buttonsInside(glassContent).count == 6 else {
+                throw RecordingFailure("Capture bar controls must live inside NSGlassEffectView.contentView so icons adapt on white backgrounds.")
+            }
+        }
         func buttons(_ view: NSView) -> [NSButton] {
             if let button = view as? NSButton { return [button] }
             return view.subviews.flatMap(buttons)
@@ -54,6 +71,7 @@ enum RecordingConcurrencySelfTest {
         panel.ignoresMouseEvents = true
         panel.orderBack(nil)
         defer { panel.orderOut(nil) }
+        panel.display()
         guard let more = controls.first(where: { $0.accessibilityLabel() == "More capture tools" }),
               let stop = controls.first(where: { $0.accessibilityLabel() == "Stop" }) else {
             throw RecordingFailure("Missing numbered capture bar buttons.")
@@ -66,14 +84,34 @@ enum RecordingConcurrencySelfTest {
         try press("3", code: 20)
         try press("4", code: 21)
         try press("5", code: 23)
+        try press("6", code: 22)
         try press("2", code: 84, flags: .numericPad)
         try press("1", code: 18, repeated: true)
         try press("3", code: 20, flags: .command)
         stop.isEnabled = false
         try press("4", code: 21)
-        guard actions == ["screen", "window", "area", "stop", "window"], menuProbe.timesChosen == 1 else {
+        guard actions == ["screen", "window", "area", "stop", "history", "window"], menuProbe.timesChosen == 1 else {
             throw RecordingFailure("A capture bar shortcut activated the wrong button or ran twice.")
         }
+        stop.isEnabled = true
+        for target in controls {
+            let host = target.superview ?? target
+            let center = host.convert(NSPoint(x: host.bounds.midX, y: host.bounds.midY), to: nil)
+            guard let move = NSEvent.mouseEvent(with: .mouseMoved, location: center, modifierFlags: [], timestamp: 0,
+                                                windowNumber: panel.windowNumber, context: nil, eventNumber: 0,
+                                                clickCount: 0, pressure: 0) else {
+                throw RecordingFailure("Could not create mouseMoved event for capture bar hover check.")
+            }
+            content.mouseMoved(with: move)
+            for candidate in controls {
+                let scale = candidate.layer?.transform.m11 ?? 1.0
+                let expected: CGFloat = (candidate === target) ? 1.20 : 1.0
+                guard abs(scale - expected) < 0.01 else {
+                    throw RecordingFailure("Hovering \(target.accessibilityLabel() ?? "?") left \(candidate.accessibilityLabel() ?? "?") at scale \(scale) instead of \(expected).")
+                }
+            }
+        }
+        stop.isEnabled = false
         guard activities.begin("scroll") else { throw RecordingFailure("Starting a concurrent scroll failed.") }
         activities.recordingStopped()
         guard activities.capture == "scroll", activities.recording.control.action == nil,

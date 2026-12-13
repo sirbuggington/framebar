@@ -55,6 +55,7 @@ final class CaptureActivities: ObservableObject {
 final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let library = CaptureLibrary()
     private let recovery = CaptureRecovery()
+    private let sounds = CaptureSounds.shared
     private var recoveringMovies = Set<URL>()
     private var studio: StudioController?
     private var prefs: PreferencesController?
@@ -75,9 +76,13 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }, onSavingProgress: { [weak self] percent in
         self?.activities.updateSavingProgress(percent)
         self?.updateStatusTitle()
+    }, beforeStartCapture: { [weak self] in
+        guard let self, !self.isQuitting, !self.waitingForRecorderToQuit else { return }
+        await self.sounds.playAndWait(.recordingStart)
     })
     private lazy var scrolling = ScrollingController(onFinish: { [weak self] image in
         self?.finishActivity()
+        self?.sounds.play(.screenshot)
         self?.receiveImage(image)
     }, onError: { [weak self] error in self?.failedActivity(error) })
     private var status: NSStatusItem!
@@ -107,6 +112,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rememberExternalApp(NSWorkspace.shared.frontmostApplication)
         LocalDiagnostics.shared.record(.appLaunched)
         PreferencesController.registerDefaults()
+        sounds.warmUp()
         LinkSharingController.cleanUpStaleCaptures()
         applySelectionPreferences()
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -116,6 +122,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         captureBar.ignoredClickWindow = { [weak self] in self?.status?.button?.window }
         captureBar.frontWindow = { [weak self] in self?.frontWindowTarget() }
+        overlay.previousApp = { [weak self] in self?.lastExternalApp }
         updateRecordingIndicator()
         setupMainMenu()
         _ = shortcuts
@@ -396,7 +403,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         captureOrigin = origin
-        captureBar.dismiss()
+        captureBar.dismiss(playSound: false)
         if id == "scroll" { scrolling.start(); return }
         let d = UserDefaults.standard
         let delay = id == "ocrArea" ? 0 : delayOverride ?? max(0,min(10,d.integer(forKey: "captureDelay")))
@@ -422,6 +429,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     presentRecognition(text)
                 } else {
                     finishActivity()
+                    sounds.play(.screenshot)
                     receiveImage(image)
                 }
             } catch { failedActivity(error) }
@@ -504,6 +512,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func recordingStateChanged(_ active: Bool) {
+        let wasRecording = activities.recording == .recording
         clock?.invalidate(); clock = nil
         recordStarted = active ? Date() : nil
         if active {
@@ -516,6 +525,14 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clock = timer
         } else {
             activities.recordingStopped()
+        }
+        if CaptureSounds.shouldPlayRecordingStop(
+            wasRecording: wasRecording,
+            active: active,
+            discarding: recorder.isDiscarding,
+            quitting: isQuitting || waitingForRecorderToQuit
+        ) {
+            sounds.play(.recordingStop)
         }
         updateRecordingIndicator()
     }
@@ -549,7 +566,7 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @discardableResult private func receiveImage(_ image: NSImage, fromEditor: Bool = false) -> Bool {
         do {
-            try received(library.store(image: image))
+            try received(library.store(image: image), focusPreview: !fromEditor)
             return true
         }
         catch {
@@ -645,10 +662,12 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    private func received(_ url: URL, showPreview: Bool = false) {
+    private func received(_ url: URL, showPreview: Bool = false, focusPreview: Bool = false) {
         studio?.refresh(latest: url, notice: nil)
-        overlay.present(url, explicitlyRequested: showPreview)
-        if UserDefaults.standard.bool(forKey: "autoCopy") && url.pathExtension.lowercased() == "png" { fileAction("copy", url) }
+        overlay.present(url, explicitlyRequested: showPreview, focus: focusPreview)
+        if UserDefaults.standard.bool(forKey: "autoCopy") && url.pathExtension.lowercased() == "png" {
+            _ = CaptureCopy.copyToPasteboard(url, to: .general)
+        }
     }
 
     private func fileAction(_ id: String, _ url: URL) {
@@ -659,8 +678,10 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "cancelShare": sharing.cancel(for: url)
         case "copyLink": sharing.copyCurrent(for: url)
         case "save": saveCopy(url)
-        case "copy":
-            _ = CaptureCopy.copyToPasteboard(url, to: .general)
+        case "copy", "copyFromKeyboard":
+            if CaptureCopy.copyToPasteboard(url, to: .general) {
+                sounds.play(.copy)
+            }
         case "ocr":
             Task {
                 do {

@@ -140,7 +140,10 @@ enum CaptureEngine {
             let frame = try await freeze(display, screen: screen, content: content, cursor: cursor)
             return FramebarImageInput.image(from: frame.image, logicalSize: frame.displayBounds.size)
         case .area:
-            let selection = try await choose(.area(areaPreset), content: content, cursor: cursor)
+            let previewEnabled = UserDefaults.standard.object(forKey: "overlayEnabled") == nil ||
+                UserDefaults.standard.bool(forKey: "overlayEnabled")
+            let selection = try await choose(.area(areaPreset), content: content, cursor: cursor,
+                                             restoreFocusOnAccept: !previewEnabled)
             guard case let .area(frame, area) = selection else { throw CancellationError() }
             let image = try frame.cropped(area)
             UserDefaults.standard.set(["display": stableID(frame.display), "rect": NSStringFromRect(area)],
@@ -252,7 +255,7 @@ enum CaptureEngine {
     }
 
     private static func choose(_ mode: CapturePickerMode, content: any CaptureSources,
-                               cursor: Bool) async throws -> CaptureChoice {
+                               cursor: Bool, restoreFocusOnAccept: Bool = true) async throws -> CaptureChoice {
         guard !isSelecting else { throw CaptureFailure.alreadySelecting }
         isSelecting = true
         let generation = cancellationGeneration
@@ -270,7 +273,7 @@ enum CaptureEngine {
         let picker = CapturePicker()
         activePicker = picker
         return try await withTaskCancellationHandler {
-            try await picker.choose(mode, frames: frames)
+            try await picker.choose(mode, frames: frames, restoreFocusOnAccept: restoreFocusOnAccept)
         } onCancel: {
             Task { @MainActor in picker.cancel() }
         }

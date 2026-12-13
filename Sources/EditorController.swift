@@ -927,7 +927,10 @@ final class ImageEditorController: NSWindowController, NSWindowDelegate {
         highlightSession = nil
         guard let image = canvas.flattenedCG, let png = try? EditorRenderer.png(image) else { showError(EditorFailure.encode); return }
         let board = NSPasteboard.general; board.clearContents()
-        if board.setData(png, forType: .png) { status.stringValue = "Copied flattened image" }
+        if board.setData(png, forType: .png) {
+            status.stringValue = "Copied flattened image"
+            CaptureSounds.shared.play(.copy)
+        }
     }
     @objc private func savePNG() {
         highlightSession = nil

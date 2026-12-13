@@ -5,10 +5,13 @@ import ScreenCaptureKit
 final class CaptureAppFocus {
     private var previousApp: NSRunningApplication?
 
-    func take() {
+    func take(fallback: NSRunningApplication? = nil) {
         let frontmost = NSWorkspace.shared.frontmostApplication
         if let frontmost, frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousApp = frontmost
+        } else if let fallback, !fallback.isTerminated,
+                  fallback.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousApp = fallback
         }
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -80,9 +83,12 @@ final class CapturePicker: NSObject {
     private let appFocus = CaptureAppFocus()
     private var panels: [CapturePanel] = []
     private var continuation: CheckedContinuation<CaptureChoice, Error>?
+    private var restoreFocusOnAccept = true
 
-    func choose(_ mode: CapturePickerMode, frames: [CaptureDisplayImage]) async throws -> CaptureChoice {
+    func choose(_ mode: CapturePickerMode, frames: [CaptureDisplayImage],
+                restoreFocusOnAccept: Bool = true) async throws -> CaptureChoice {
         try Task.checkCancellation()
+        self.restoreFocusOnAccept = restoreFocusOnAccept
         return try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             let pointer = NSEvent.mouseLocation
@@ -155,7 +161,11 @@ final class CapturePicker: NSObject {
             panel.close()
         }
         panels.removeAll()
-        appFocus.restore()
+        if case .success = result, !restoreFocusOnAccept {
+            appFocus.forget()
+        } else {
+            appFocus.restore()
+        }
         continuation.resume(with: result)
     }
 }

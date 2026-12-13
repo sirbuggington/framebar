@@ -13,6 +13,7 @@ struct LibraryHistoryView: View {
     @State private var search = ""
     @State private var filter: LibraryFormat?
     @State private var selectedForTrash: LibraryEntry?
+    @State private var confirmingClearHistory = false
     @State private var actionError: String?
     @FocusState private var searchIsFocused: Bool
 
@@ -53,6 +54,9 @@ struct LibraryHistoryView: View {
                 .labelsHidden().pickerStyle(.segmented).fixedSize()
                 Button(action: refresh) { Image(systemName: "arrow.clockwise") }
                     .keyboardShortcut("r").accessibilityLabel("Refresh history").help("Refresh history (⌘R)")
+                Button("Clear History") { confirmingClearHistory = true }
+                    .disabled(library.entries.isEmpty)
+                    .help("Move all captures in history to the Trash")
             }
             .padding(.horizontal, 19).padding(.vertical, 13)
             Divider()
@@ -115,6 +119,24 @@ struct LibraryHistoryView: View {
             Button("Cancel", role: .cancel) {}
         } message: { entry in
             Text(entry.title)
+        }
+        .alert("Clear capture history?", isPresented: $confirmingClearHistory) {
+            Button("Clear History", role: .destructive) {
+                do {
+                    try library.clearHistory()
+                    actionError = nil
+                    search = ""
+                    filter = nil
+                } catch {
+                    actionError = error.localizedDescription
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let count = library.entries.count
+            Text(count == 1
+                 ? "1 capture will be moved to the Trash."
+                 : "All \(count) captures will be moved to the Trash.")
         }
     }
 }

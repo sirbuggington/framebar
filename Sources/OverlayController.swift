@@ -79,13 +79,16 @@ private struct OverlayPreferences: Equatable {
 final class OverlayController: NSObject {
     private let onAction: (String, URL) -> Void
     private let defaults: UserDefaults
+    private let appFocus = CaptureAppFocus()
+    var previousApp: (() -> NSRunningApplication?)?
     private var card: OverlayCardModel?
-    private var queuedPreview: (url: URL, explicitlyRequested: Bool)?
+    private var queuedPreview: (url: URL, explicitlyRequested: Bool, focus: Bool)?
     private var lastURL: URL?
-    private var preview: NSPanel?
+    private var preview: OverlayPreviewPanel?
     private var previewScreen: NSScreen?
     private var loadPreview: Task<Void, Never>?
     private var dismissTimer: Timer?
+    private var deactivateObserver: NSObjectProtocol?
     private var wantsPreview = false
     private var hovering = false
     private var showingRequestedPreview = false
@@ -109,17 +112,21 @@ final class OverlayController: NSObject {
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
     }
 
-    func present(_ url: URL, explicitlyRequested: Bool = false) {
+    deinit {
+        if let deactivateObserver { NotificationCenter.default.removeObserver(deactivateObserver) }
+    }
+
+    func present(_ url: URL, explicitlyRequested: Bool = false, focus: Bool = false) {
         guard url.isFileURL else { return }
         settings = OverlayPreferences(defaults)
         if explicitlyRequested { isPreviewTemporarilyHidden = false }
         if let card, !isPreviewTemporarilyHidden,
            card.linkState.inProgress || (showingRequestedPreview && !explicitlyRequested && !hiddenBySettings) {
             if explicitlyRequested || (settings.enabled && queuedPreview?.explicitlyRequested != true) {
-                queuedPreview = (url, explicitlyRequested)
+                queuedPreview = (url, explicitlyRequested, focus)
             }
         } else if explicitlyRequested || settings.enabled {
-            displayPreview(url, explicitlyRequested: explicitlyRequested)
+            displayPreview(url, explicitlyRequested: explicitlyRequested, focus: focus)
         } else {
             dismissPreview()
         }
@@ -143,7 +150,7 @@ final class OverlayController: NSObject {
         lastURL = url
         defaults.set(url.path, forKey: "overlayLastPreviewPath")
         isPreviewTemporarilyHidden = false
-        displayPreview(url)
+        displayPreview(url, focus: true)
         return wantsPreview
     }
 
@@ -248,7 +255,7 @@ final class OverlayController: NSObject {
         } else { scheduleDismiss() }
     }
 
-    private func displayPreview(_ url: URL, explicitlyRequested: Bool = false) {
+    private func displayPreview(_ url: URL, explicitlyRequested: Bool = false, focus: Bool = false) {
         dismissPreview()
         guard let screen = targetScreen else { return }
         showingRequestedPreview = explicitlyRequested
@@ -257,34 +264,103 @@ final class OverlayController: NSObject {
         previewScreen = screen
         let size = settings.size
         let panel = OverlayPreviewPanel(contentRect: CGRect(origin: .zero, size: size),
-                                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+                                        styleMask: [.borderless], backing: .buffered, defer: false)
         panel.title = "Framebar capture preview"
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = false
         panel.configureForOverlay()
         preview = panel
         panel.onSwipeDismiss = { [weak self, weak panel] in
             guard let self, self.preview === panel else { return }
-            self.dismissAndShowQueuedPreview()
+            self.dismissAndShowQueuedPreview(restoreFocus: true)
         }
         let model = OverlayCardModel(url: url,
             action: { [weak self] action in
-                guard let self else { return }
-                if action == "dismiss" { self.dismissAndShowQueuedPreview(); return }
-                if action == "open" { self.dismissAndShowQueuedPreview() }
-                self.onAction(action, url)
+                self?.performCardAction(action, url: url, fromKeyboard: false)
             }, hover: { [weak self, weak panel] inside in
                 guard let self, self.preview === panel else { return }
                 self.hovering = inside
                 self.scheduleDismiss()
             })
         card = model
+        panel.offersStillActions = model.offersStillActions
+        panel.onFocusChange = { [weak model] focused in
+            model?.isFocused = focused
+        }
+        panel.onKeyAction = { [weak self, weak panel] action in
+            guard let self, self.preview === panel else { return false }
+            self.performCardAction(action, url: url, fromKeyboard: true)
+            return true
+        }
         let host = NSHostingView(rootView: OverlayCard(model: model))
         host.sizingOptions = []
         panel.contentView = host
         panel.setContentSize(size)
         positionPreview(on: screen)
-        if canShowCard { panel.orderFrontRegardless() }
+        if canShowCard {
+            if focus && NSApp.activationPolicy() != .prohibited {
+                appFocus.take(fallback: previousApp?())
+                panel.makeKeyAndOrderFront(nil)
+                startDeactivateMonitoring()
+            } else {
+                panel.orderFrontRegardless()
+            }
+        }
         scheduleDismiss()
         refreshMedia(model)
+    }
+
+    private func performCardAction(_ action: String, url: URL, fromKeyboard: Bool) {
+        if action == "dismiss" {
+            dismissAndShowQueuedPreview(restoreFocus: true)
+            return
+        }
+        if action == "copy" {
+            onAction("copy", url)
+            card?.markCopied()
+            if fromKeyboard || preview?.isKeyWindow == true {
+                stopDeactivateMonitoring()
+                appFocus.restore()
+                if settings.duration > 0 {
+                    scheduleDismiss(after: min(1.0, settings.duration))
+                }
+            }
+            return
+        }
+        if action == "open" {
+            appFocus.forget()
+            dismissAndShowQueuedPreview(restoreFocus: false)
+            onAction("open", url)
+            return
+        }
+        if action == "save" || action == "share" {
+            appFocus.forget()
+        } else if fromKeyboard {
+            stopDeactivateMonitoring()
+            appFocus.restore()
+        }
+        onAction(action, url)
+    }
+
+    private func startDeactivateMonitoring() {
+        stopDeactivateMonitoring()
+        deactivateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !NSApp.isActive else { return }
+                self.appFocus.forget()
+                self.card?.isFocused = false
+                self.stopDeactivateMonitoring()
+            }
+        }
+    }
+
+    private func stopDeactivateMonitoring() {
+        if let deactivateObserver {
+            NotificationCenter.default.removeObserver(deactivateObserver)
+            self.deactivateObserver = nil
+        }
     }
 
     func refreshMedia(_ model: OverlayCardModel) {
@@ -301,19 +377,21 @@ final class OverlayController: NSObject {
         }
     }
 
-    private func dismissAndShowQueuedPreview() {
+    private func dismissAndShowQueuedPreview(restoreFocus: Bool = false) {
         let next = queuedPreview
-        dismissPreview()
+        let shouldRestore = restoreFocus && next == nil
+        dismissPreview(restoreFocus: shouldRestore)
         if let next, next.explicitlyRequested || settings.enabled {
-            present(next.url, explicitlyRequested: next.explicitlyRequested)
+            present(next.url, explicitlyRequested: next.explicitlyRequested, focus: next.focus)
         }
     }
 
-    private func dismissPreview() {
+    private func dismissPreview(restoreFocus: Bool = false) {
         queuedPreview = nil
         showingRequestedPreview = false
         wantsPreview = false
         hovering = false
+        stopDeactivateMonitoring()
         dismissTimer?.invalidate()
         dismissTimer = nil
         loadPreview?.cancel()
@@ -321,15 +399,16 @@ final class OverlayController: NSObject {
         preview?.orderOut(nil)
         preview = nil
         card = nil
+        if restoreFocus { appFocus.restore() } else { appFocus.forget() }
     }
 
-    private func scheduleDismiss() {
+    private func scheduleDismiss(after overrideDuration: Double? = nil) {
         dismissTimer?.invalidate()
         guard wantsPreview, !hovering, canShowCard, card?.linkState.inProgress != true else { return }
-        let duration = settings.duration
+        let duration = overrideDuration ?? settings.duration
         guard duration.isFinite, duration > 0 else { return }
         dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.dismissAndShowQueuedPreview() }
+            MainActor.assumeIsolated { self?.dismissAndShowQueuedPreview(restoreFocus: true) }
         }
     }
 

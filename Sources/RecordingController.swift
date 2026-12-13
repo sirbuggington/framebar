@@ -178,17 +178,20 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     private let onError: (Error) -> Void
     private let onState: (Bool) -> Void
     private let onSavingProgress: (Int?) -> Void
+    private let beforeStartCapture: (() async -> Void)?
     private let sourceRecovery: CameraSourceRecovery
     private let cameraFinishTimeout: TimeInterval
     private let discardTimeout: Duration
     private let fileWaitTimeout: Duration
     private let chooseWaitAction: ((String, String) -> WaitChoice)?
     var isBusy: Bool { choosing || active != nil }
+    var isDiscarding: Bool { active?.discard == true }
     var isWaitingForCamera: Bool { active?.waitingForCamera == true }
     var isWaitingForFile: Bool { active?.waitingForFile == true }
 
     init(onFinish: @escaping (URL, MovieProgress) async throws -> Bool, onError: @escaping (Error) -> Void,
          onState: @escaping (Bool) -> Void, onSavingProgress: @escaping (Int?) -> Void,
+         beforeStartCapture: (() async -> Void)? = nil,
          sourceRecovery: CameraSourceRecovery? = nil,
          cameraFinishTimeout: TimeInterval = 12,
          discardTimeout: Duration = .seconds(15),
@@ -198,6 +201,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         self.onError = onError
         self.onState = onState
         self.onSavingProgress = onSavingProgress
+        self.beforeStartCapture = beforeStartCapture
         self.sourceRecovery = sourceRecovery ?? .shared
         self.cameraFinishTimeout = cameraFinishTimeout
         self.discardTimeout = discardTimeout
@@ -391,6 +395,10 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             // once, when the real recording starts.
             let probeStream = SCStream(filter: filter, configuration: preview, delegate: self)
             try await prepareCamera(run, screen: probeStream, edge: cameraEdge)
+            try requireActive(run)
+        }
+        if let beforeStartCapture {
+            await beforeStartCapture()
             try requireActive(run)
         }
         // Attach before starting the actual recording stream. ScreenCaptureKit
