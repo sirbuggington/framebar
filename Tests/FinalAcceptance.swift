@@ -251,9 +251,42 @@ enum FinalAcceptance {
             throw Failure(reason: "Copy Screenshot did not place the exact image on the private clipboard.")
         }
 
+        let suite = "Framebar-AutoCopy-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        PreferencesController.registerDefaults(in: defaults)
+        var played = [Data]()
+        let sounds = CaptureSounds(defaults: defaults) { clip, _ in played.append(clip); return true }
+        board.clearContents()
+        sounds.play(.screenshot)
+        guard CaptureCopy.copyAutomatically(image, to: board, defaults: defaults, sounds: sounds),
+              board.data(forType: .png) == png, board.string(forType: .fileURL) == nil,
+              played == [CaptureSoundAssets.rangefinder, CaptureSoundAssets.copy] else {
+            throw Failure(reason: "A default screenshot should copy its pixels and play the shutter and copy click.")
+        }
+        defaults.set(false, forKey: CaptureSounds.enabledKey)
+        board.clearContents()
+        guard CaptureCopy.copyAutomatically(image, to: board, defaults: defaults, sounds: sounds),
+              board.data(forType: .png) == png, played.count == 2 else {
+            throw Failure(reason: "Muting sounds should still allow automatic copying.")
+        }
+        defaults.set(true, forKey: CaptureSounds.enabledKey)
+        defaults.set(false, forKey: "autoCopy")
+        let before = board.changeCount
+        guard !CaptureCopy.copyAutomatically(image, to: board, defaults: defaults, sounds: sounds),
+              board.changeCount == before, played.count == 2 else {
+            throw Failure(reason: "Disabling automatic copying should leave the clipboard alone and skip the click.")
+        }
+        defaults.set(true, forKey: "autoCopy")
+
         for ext in ["mp4", "gif"] {
             let recording = folder.appendingPathComponent("clip." + ext)
             try Data("synthetic recording".utf8).write(to: recording)
+            let previous = board.changeCount
+            guard !CaptureCopy.copyAutomatically(recording, to: board, defaults: defaults, sounds: sounds),
+                  board.changeCount == previous, played.count == 2 else {
+                throw Failure(reason: "Recordings should never be copied automatically.")
+            }
             let positions = recording.deletingPathExtension().appendingPathExtension("framecursor.json")
             try Data(#"{"version":1,"clicks":[]}"#.utf8).write(to: positions)
             guard CaptureCopy.copyToPasteboard(recording, to: board),
@@ -269,7 +302,8 @@ enum FinalAcceptance {
             throw Failure(reason: "The private test clipboard could not be initialized.")
         }
         let change = board.changeCount
-        guard !CaptureCopy.copyToPasteboard(folder.appendingPathComponent("removed.png"), to: board),
+        guard !CaptureCopy.copyAutomatically(folder.appendingPathComponent("removed.png"), to: board,
+                                             defaults: defaults, sounds: sounds), played.count == 2,
               board.changeCount == change, board.string(forType: .string) == "previous clipboard contents" else {
             throw Failure(reason: "Copying a missing capture erased the previous clipboard contents.")
         }

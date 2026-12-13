@@ -663,11 +663,10 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func received(_ url: URL, showPreview: Bool = false, focusPreview: Bool = false) {
+        let copied = CaptureCopy.copyAutomatically(url, to: .general, defaults: .standard, sounds: sounds)
         studio?.refresh(latest: url, notice: nil)
-        overlay.present(url, explicitlyRequested: showPreview, focus: focusPreview)
-        if UserDefaults.standard.bool(forKey: "autoCopy") && url.pathExtension.lowercased() == "png" {
-            _ = CaptureCopy.copyToPasteboard(url, to: .general)
-        }
+        // Leave the previous app ready for Command-V after a successful copy.
+        overlay.present(url, explicitlyRequested: showPreview, focus: focusPreview && !copied)
     }
 
     private func fileAction(_ id: String, _ url: URL) {
@@ -817,6 +816,14 @@ final class FramebarDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 enum CaptureCopy {
+    @MainActor static func copyAutomatically(_ url: URL, to board: NSPasteboard,
+                                            defaults: UserDefaults, sounds: CaptureSounds) -> Bool {
+        guard defaults.bool(forKey: "autoCopy"), url.pathExtension.lowercased() == "png",
+              copyToPasteboard(url, to: board) else { return false }
+        sounds.confirmAutomaticCopy()
+        return true
+    }
+
     @MainActor static func copyToPasteboard(_ url: URL, to board: NSPasteboard) -> Bool {
         guard url.isFileURL, (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return false }
         switch url.pathExtension.lowercased() {

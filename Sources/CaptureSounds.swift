@@ -45,6 +45,7 @@ final class CaptureSounds: NSObject, AVAudioPlayerDelegate {
     private let defaults: UserDefaults
     private let playback: ((Data, Float) -> Bool)?
     private var activePlayers: [AVAudioPlayer] = []
+    private weak var shutterPlayer: AVAudioPlayer?
     private var prewarmedPlayers: [CaptureSoundEffect: AVAudioPlayer] = [:]
     private var completions: [ObjectIdentifier: () -> Void] = [:]
     private let maxConcurrentPlayers = 6
@@ -130,7 +131,23 @@ final class CaptureSounds: NSObject, AVAudioPlayerDelegate {
             player.volume = gain
             if player.play() { return true }
         }
-        return startPlayer(data, volume: gain) != nil
+        let player = startPlayer(data, volume: gain)
+        if effect == .screenshot { shutterPlayer = player }
+        return player != nil
+    }
+
+    func confirmAutomaticCopy() {
+        guard isEnabled else { return }
+        guard let shutterPlayer, shutterPlayer.isPlaying else {
+            play(.copy)
+            return
+        }
+        // Only the confirmation waits for the shutter. The image is already available to paste.
+        let remaining = max(0, shutterPlayer.duration - shutterPlayer.currentTime)
+        Task {
+            try await Task.sleep(for: .seconds(remaining))
+            play(.copy)
+        }
     }
 
     /// Plays an effect and waits until CoreAudio finishes draining it (including Bluetooth

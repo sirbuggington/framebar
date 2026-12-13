@@ -5,7 +5,7 @@ Framebar is a native Mac menu-bar app for screenshots, screen recording, and ann
 ## First capture
 
 1. Open Framebar and click **Area** on the floating bar. Allow screen recording if macOS asks. If macOS declines the capture, Framebar opens **Settings → Permissions**, where you can check screen access and open the matching privacy setting for this copy of Framebar. If macOS asks you to quit and reopen after approval, do that and try **Area** again.
-2. Drag around what you want to capture. The corner preview lets you copy, save, drag, share, or open the editor. The original stays in **Capture History**.
+2. Drag around what you want to capture. Framebar copies the screenshot automatically, so you can paste it with **⌘V**. With sound effects on, you’ll hear the shutter followed by a copy click. The corner preview still lets you save, drag, share, or edit the image. The original stays in **Capture History**.
 3. Press **Control–Shift–2** to open the floating capture bar from another app. Choose **More** for scrolling capture, text recognition, a timer, or fixed dimensions. Click anywhere outside the bar or press Escape to dismiss it.
 
 With the capture bar open, press **1** for Fullscreen, **2** for Window, **3** for Area, **4** for Record (or Stop while recording), and **5** for More. Fullscreen captures the display under your pointer. Window captures the front window of the app you were using before Framebar. Both work with a single click or number key.
@@ -29,7 +29,9 @@ In Recording or the Video Editor, choose **Save these settings** to make the cur
 
 ## Privacy and free sharing
 
-Captures and editable projects stay on this Mac unless you choose to export, drag, copy, or share them. The installed app runs in Apple’s App Sandbox. Open **Settings → Permissions** to check access or approve it ahead of time. Microphone and camera are optional and only used when enabled for a recording. Granting access in Settings starts no capture. Using the same signing identity for local builds helps macOS recognize updates. macOS can still ask you to renew access.
+Framebar saves captures and editable projects on this Mac. Screenshots also replace the contents of the system clipboard by default. To turn this off, uncheck **Settings → Capture → After capture → Automatically copy screenshots**. Recordings and GIFs only copy when you choose Copy.
+
+The installed app runs in Apple’s App Sandbox. Open **Settings → Permissions** to check access or approve it ahead of time. Microphone and camera are optional and only used when enabled for a recording. Granting access in Settings starts no capture. Using the same signing identity for local builds helps macOS recognize updates. macOS can still ask you to renew access.
 
 If macOS shows Framebar enabled but **Check Access** says **Denied**, quit and reopen the installed copy. If the denial persists, remove only Framebar under **Privacy & Security → Screen & System Audio Recording**. If the remove button is disabled, run `tccutil reset ScreenCapture local.framebar.capture` in Terminal to clear only Framebar’s screen approval. Use the **+** button in that same list to add the copy you run from Applications, choose **Quit & Reopen**, then try **Check Access** again.
 

@@ -140,10 +140,10 @@ enum CaptureEngine {
             let frame = try await freeze(display, screen: screen, content: content, cursor: cursor)
             return FramebarImageInput.image(from: frame.image, logicalSize: frame.displayBounds.size)
         case .area:
-            let previewEnabled = UserDefaults.standard.object(forKey: "overlayEnabled") == nil ||
-                UserDefaults.standard.bool(forKey: "overlayEnabled")
+            let defaults = UserDefaults.standard
+            let previewEnabled = defaults.object(forKey: "overlayEnabled") == nil || defaults.bool(forKey: "overlayEnabled")
             let selection = try await choose(.area(areaPreset), content: content, cursor: cursor,
-                                             restoreFocusOnAccept: !previewEnabled)
+                                             restoreFocusOnAccept: !previewEnabled || defaults.bool(forKey: "autoCopy"))
             guard case let .area(frame, area) = selection else { throw CancellationError() }
             let image = try frame.cropped(area)
             UserDefaults.standard.set(["display": stableID(frame.display), "rect": NSStringFromRect(area)],

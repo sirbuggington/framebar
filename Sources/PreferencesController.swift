@@ -7,12 +7,12 @@ final class PreferencesController: NSWindowController, NSWindowDelegate {
     private let navigation = SettingsNavigation()
     private let access: CapturePermissions
 
-    static func registerDefaults() {
-        UserDefaults.standard.register(defaults: [
+    static func registerDefaults(in defaults: UserDefaults = .standard) {
+        defaults.register(defaults: [
             "captureCursor": false, "windowShadow": true, "captureDelay": 0,
             "windowBackdropMode": "transparent", "windowBackdropColor": WindowBackdrop.defaultColor,
             "areaPreset": "free", "areaWidth": 1280, "areaHeight": 720,
-            "autoCopy": false, "historyDays": 30,
+            "autoCopy": true, "historyDays": 30,
             CaptureSounds.enabledKey: true, CaptureSounds.shutterKey: CaptureShutterStyle.rangefinder.rawValue,
             CaptureSounds.screenshotVolumeKey: CaptureSounds.defaultScreenshotVolume,
             CaptureSounds.recordingVolumeKey: CaptureSounds.defaultRecordingVolume,
@@ -95,7 +95,7 @@ private struct FramebarSettings: View {
     @AppStorage("areaPreset") private var areaPreset = "free"
     @AppStorage("areaWidth") private var width = 1280
     @AppStorage("areaHeight") private var height = 720
-    @AppStorage("autoCopy") private var copy = false
+    @AppStorage("autoCopy") private var copy = true
     @AppStorage("historyDays") private var historyDays = 30
     @AppStorage(CaptureSounds.enabledKey) private var playSounds = true
     @AppStorage(CaptureSounds.shutterKey) private var shutterSound = CaptureShutterStyle.rangefinder.rawValue
